@@ -7,14 +7,23 @@ async) touches a single module.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
 
+from app.events import Poison, TaskEvent
 from app.models import Task
 
 
 class TaskRepository(Protocol):
     async def get(self, task_id: str) -> Task | None: ...
 
+    async def upsert_many(self, events: Sequence[TaskEvent]) -> None:
+        """Idempotent: writing the same event again leaves the store unchanged."""
+
     async def ensure_indexes(self) -> None: ...
 
     async def ping(self) -> None: ...
+
+
+class DeadLetterSink(Protocol):
+    async def send(self, poison: Poison) -> None: ...

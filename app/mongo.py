@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
-from pymongo import ASCENDING
+from pymongo import ASCENDING, UpdateOne
 
 from app.config import Settings
+from app.events import TaskEvent
 from app.models import Task
 
 _TASK_FIELDS = {"_id": 0, "id": 1, "title": 1, "parent_task_id": 1}
@@ -38,6 +40,27 @@ class MongoTaskRepository:
     async def get(self, task_id: str) -> Task | None:
         doc = await self._col.find_one({"id": task_id}, _TASK_FIELDS)
         return Task.model_validate(doc) if doc else None
+
+    async def upsert_many(self, events: Sequence[TaskEvent]) -> None:
+        """One unordered bulk write of idempotent upserts keyed by `id`.
+
+        The caller deduplicates ids within a batch, so the order of operations
+        inside the bulk write does not matter. The unique index on `id` means
+        concurrent upserts of the same new id can never create a duplicate:
+        the loser of the race gets E11000, which the server retries as an
+        update (MongoDB >= 4.2; covered by an integration test).
+        """
+        if not events:
+            return
+        ops = [
+            UpdateOne(
+                {"id": e.id},
+                {"$set": {"id": e.id, "title": e.title, "parent_task_id": e.parent_task_id}},
+                upsert=True,
+            )
+            for e in events
+        ]
+        await self._col.bulk_write(ops, ordered=False)
 
     async def ensure_indexes(self) -> None:
         await self._col.create_index([("id", ASCENDING)], unique=True, name="uniq_id")

@@ -22,8 +22,22 @@ class Settings(BaseSettings):
     redis_socket_timeout_s: float = 0.1
     redis_connect_timeout_s: float = 0.1
 
-    # Kafka
+    # Kafka / ingestion
     kafka_bootstrap_servers: str = "localhost:9092"
+    kafka_topic: str = "tasks.events"
+    kafka_dlq_topic: str = "tasks.events.dlq"
+    kafka_group_id: str = "task-dependency-service"
+    # Lower than the client default (5 min) so a topic created after start-up
+    # is picked up quickly.
+    kafka_metadata_max_age_ms: int = 30_000
+    # Run the consumer inside the API process. Set false when scaling ingestion
+    # out with `python -m app.worker`.
+    ingest_enabled: bool = True
+    ingest_batch_max_records: int = 500
+    ingest_poll_timeout_ms: int = 1000
+    ingest_write_attempts: int = 5
+    ingest_retry_base_s: float = 0.2
+    ingest_retry_max_s: float = 5.0
 
     log_level: str = "INFO"
     log_json: bool = True
