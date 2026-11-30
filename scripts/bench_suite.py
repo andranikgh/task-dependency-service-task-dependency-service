@@ -30,7 +30,7 @@ from scripts.produce_events import encode, publish, random_tree
 
 
 @contextmanager
-def api(port: int, **env: str) -> Iterator[str]:
+def api(port: int, **env: str) -> Iterator[tuple[str, int]]:
     full = os.environ | {"LOG_LEVEL": "WARNING", "INGEST_ENABLED": "false"} | env
     proc = subprocess.Popen(
         [
@@ -57,24 +57,21 @@ def api(port: int, **env: str) -> Iterator[str]:
             if time.monotonic() > deadline:
                 raise RuntimeError(f"API on {port} did not become ready")
             time.sleep(0.2)
-        yield url
+        yield url, proc.pid
     finally:
         proc.terminate()
         proc.wait(timeout=30)
 
 
-def rss_mb(port: int) -> float | None:
-    out = subprocess.run(
-        ["pgrep", "-f", f"--port {port}"], capture_output=True, text=True
-    ).stdout.split()
-    for pid in out:
-        try:
-            with open(f"/proc/{pid}/status") as fh:
-                for line in fh:
-                    if line.startswith("VmRSS"):
-                        return round(int(line.split()[1]) / 1024, 1)
-        except OSError:
-            continue
+def rss_mb(pid: int) -> float | None:
+    """Resident memory (VmRSS) of the API process, read from /proc by pid."""
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
     return None
 
 
@@ -98,7 +95,7 @@ async def ingest_while_reading(
 
     ingest_task = asyncio.create_task(ingest())
     reads = await run(
-        url, ids, concurrency=16, requests=4000, warm=False, label="d100 during ingest"
+        url, ids, concurrency=16, requests=4000, warm=False, label="d100 during ingest", procs=4
     )
     took = await ingest_task
     await mc.close()
@@ -121,6 +118,7 @@ def main() -> None:
     ap.add_argument("--kafka", default=os.environ.get("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"))
     ap.add_argument("--requests", type=int, default=2000)
     ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--procs", type=int, default=4, help="load-generator processes")
     ap.add_argument("--ingest-n", type=int, default=100_000)
     ap.add_argument("--out", default="bench_results.json")
     args = ap.parse_args()
@@ -137,7 +135,7 @@ def main() -> None:
     buckets = [b for b in ("wide", "d10", "d100", "d999") if b in targets]
     probes = [b for b in targets if b.startswith("probe-")]
 
-    with api(8012, CHAIN_CACHE_ENABLED="false", **base) as url:
+    with api(8012, CHAIN_CACHE_ENABLED="false", **base) as (url, pid):
         for b in buckets + probes:
             rows.append(
                 asyncio.run(
@@ -148,12 +146,13 @@ def main() -> None:
                         requests=n,
                         warm=False,
                         label=f"{b} | redis-off",
+                        procs=args.procs,
                     )
                 )
             )
-        rss_off = rss_mb(8012)
+        rss_off = rss_mb(pid)
 
-    with api(8011, **base) as url:
+    with api(8011, **base) as (url, pid):
         for b in buckets:
             flush()
             distinct = min(n, len(targets[b]))
@@ -166,6 +165,7 @@ def main() -> None:
                         requests=distinct,
                         warm=False,
                         label=f"{b} | cold cache",
+                        procs=args.procs,
                     )
                 )
             )
@@ -178,6 +178,7 @@ def main() -> None:
                         requests=n,
                         warm=True,
                         label=f"{b} | warm cache",
+                        procs=args.procs,
                     )
                 )
             )
@@ -191,10 +192,11 @@ def main() -> None:
                         requests=n,
                         warm=True,
                         label=f"{b} | warm cache",
+                        procs=args.procs,
                     )
                 )
             )
-        rss_on = rss_mb(8011)
+        rss_on = rss_mb(pid)
 
     topic = f"bench.events.{uuid.uuid4().hex[:6]}"
 
@@ -218,7 +220,7 @@ def main() -> None:
         KAFKA_DLQ_TOPIC=f"{topic}.dlq",
         KAFKA_GROUP_ID=f"bench-{uuid.uuid4().hex[:6]}",
         **base,
-    ) as url:
+    ) as (url, pid):
         ing = asyncio.run(
             ingest_while_reading(
                 url, targets["d100"], args.kafka, topic, args.mongodb_url, args.db, args.ingest_n
