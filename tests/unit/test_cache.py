@@ -340,7 +340,7 @@ async def test_only_complete_results_are_stored_in_the_cache() -> None:
     await dependency_chain("orphan", repo, cache, max_depth=10, segment=5)
     await cache.flush()
 
-    assert [k for k in fake.data if k.startswith("chain:v3:")] == [cache.key("c")]
+    assert [k for k in fake.data if k.startswith("chain:v4:")] == [cache.key("c")]
 
 
 async def test_broken_cache_still_returns_the_correct_chain() -> None:
@@ -428,3 +428,31 @@ def test_build_cache_derives_a_hard_deadline_from_the_redis_timeouts() -> None:
     assert isinstance(
         build_cache(Settings(_env_file=None, chain_cache_enabled=False)), NullChainCache
     )
+
+
+CAPPED = ChainResponse(
+    task_id="c",
+    chain=[Task(id="r", title="R", parent_task_id="x")],
+    complete=False,
+    issue="max_depth_exceeded",
+)
+
+
+async def test_a_chain_cut_at_the_cap_is_cached_and_valid_only_under_that_cap() -> None:
+    fake = FakeRedis()
+    cap1, _ = make_cache(fake, max_depth=1)
+    cap5, _ = make_cache(fake, max_depth=5)
+    await put(cap1, CAPPED)
+
+    assert (await cap1.get("c")).response == CAPPED
+    assert (await cap5.get("c")).raw is None  # a larger cap would return more
+
+
+@pytest.mark.parametrize("issue", ["missing_ancestor", "cycle_detected"])
+async def test_chains_that_may_still_change_are_never_cached(issue: str) -> None:
+    fake = FakeRedis()
+    cache, _ = make_cache(fake)
+
+    await put(cache, ChainResponse(task_id="c", chain=[], complete=False, issue=issue))
+
+    assert cache.key("c") not in fake.data

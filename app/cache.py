@@ -3,7 +3,8 @@ fail or slow down beyond its timeout budget: every error is logged, counted
 and turned into a cache miss.
 
 Policy:
-- only complete chains are cached (an incomplete one may complete any moment);
+- complete chains and chains cut at the depth cap are cached; chains with a
+  missing ancestor (may complete any moment) or a cycle are not;
 - TTL with jitter; ingesting task X deletes X's entry;
 - staleness bound: an ancestor's change reaches cached descendants within the
   TTL (+ jitter).
@@ -26,7 +27,7 @@ from redis.asyncio.retry import Retry
 from redis.backoff import ExponentialBackoff
 
 from app.config import Settings
-from app.models import ChainResponse
+from app.models import ChainIssue, ChainResponse
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -88,6 +89,14 @@ class CircuitBreaker:
             if self._opened_at is None:
                 log.warning("cache circuit opened", extra={"failures": self._consecutive})
             self._opened_at = self._clock()
+
+
+def cacheable(response: ChainResponse) -> bool:
+    """Complete chains, and chains cut at the depth cap: no late arrival can
+    change either (only an update to a task *in* the chain can, which the
+    TTL bounds). Chains with a missing ancestor may complete at any moment,
+    and cycles are bad data worth re-checking: those are never cached."""
+    return response.complete or response.issue is ChainIssue.MAX_DEPTH_EXCEEDED
 
 
 @dataclass(frozen=True)
@@ -177,8 +186,8 @@ class RedisChainCache:
         # The depth cap is deliberately NOT part of the key: a complete chain
         # of n ancestors is the right answer under any cap >= n, and API and
         # worker processes must agree on keys even if their caps differ.
-        # Value: b"<chain length>|<response JSON>".
-        return f"chain:v3:{task_id}"
+        # Value: b"<chain length>[+]|<response JSON>" ("+" = cut at the cap).
+        return f"chain:v4:{task_id}"
 
     @staticmethod
     def generation_key(task_id: str) -> str:
@@ -201,13 +210,17 @@ class RedisChainCache:
         if value is None:
             self.stats["miss"] += 1
             return CacheLookup(None, token)
-        length, sep, body = _bytes(value).partition(b"|")
+        prefix, sep, body = _bytes(value).partition(b"|")
+        capped = prefix.endswith(b"+")
+        length = prefix[:-1] if capped else prefix
         if not sep or not length.isdigit() or not body.startswith(b"{"):
             self.stats["error"] += 1
             log.warning("corrupt cache entry ignored", extra={"task_id": task_id})
             return CacheLookup(None, token)
-        if int(length) > self._max_depth:
-            # Cached under a larger cap: under this cap the answer is truncated.
+        # A complete chain is right under any cap >= its length; a chain cut
+        # at the cap is right only under that same cap.
+        valid = int(length) == self._max_depth if capped else int(length) <= self._max_depth
+        if not valid:
             self.stats["miss"] += 1
             return CacheLookup(None, token)
         self.stats["hit"] += 1
@@ -217,9 +230,10 @@ class RedisChainCache:
         """Cache a chain (`body` = its serialized JSON) in the background: the
         response never waits for Redis, so a slow-but-up Redis does not add
         latency to misses."""
-        if not response.complete or token is None:
-            return  # incomplete chains may complete at any moment: never cached
-        payload = f"{len(response.chain)}|".encode() + body
+        if not cacheable(response) or token is None:
+            return
+        capped = "+" if response.issue is ChainIssue.MAX_DEPTH_EXCEEDED else ""
+        payload = f"{len(response.chain)}{capped}|".encode() + body
         if len(payload) > self._max_bytes:
             self.stats["too_large"] += 1
             return

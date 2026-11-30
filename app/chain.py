@@ -132,6 +132,5 @@ async def dependency_chain(
         task_id=task_id, chain=result.chain, complete=result.complete, issue=result.issue
     )
     body = response.model_dump_json().encode()
-    if response.complete:
-        cache.set(response, body, lookup.token)
+    cache.set(response, body, lookup.token)  # the cache decides what is cacheable
     return body
