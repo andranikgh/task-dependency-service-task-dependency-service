@@ -11,6 +11,7 @@ import os
 import random
 
 import pytest
+import redis
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -52,7 +53,10 @@ def test_endpoint_matches_oracle(
         client = mongo.create_client(s)
         repo = mongo.MongoTaskRepository(mongo.tasks_collection(client, s))
         try:
+            # Data is written straight to Mongo (no ingest -> no invalidation),
+            # so each example starts from an empty store *and* an empty cache.
             await mongo.tasks_collection(client, s).delete_many({})
+            redis.Redis.from_url(os.environ["REDIS_URL"]).flushdb()
             for lo, hi in itertools.pairwise(cuts):
                 await repo.upsert_many(plan_batch(records[lo:hi]).events)
             async with app_client(CHAIN_MAX_DEPTH="8", CHAIN_SEGMENT_SIZE="3") as api:

@@ -11,9 +11,13 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     # MongoDB: explicit timeouts so an outage fails fast instead of hanging.
+    # mongo_timeout_ms is the driver's client-side operation timeout (CSOT):
+    # a hard cap on each operation *including* server selection, connection
+    # set-up and retries. The others bound the individual steps.
     mongodb_url: str = "mongodb://localhost:27017"
     mongodb_db: str = "taskdb"
     mongodb_collection: str = "tasks"
+    mongo_timeout_ms: int = Field(default=2000, gt=0)
     mongo_server_selection_timeout_ms: int = 2000
     mongo_connect_timeout_ms: int = 2000
     mongo_socket_timeout_ms: int = 5000
@@ -22,6 +26,17 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379"
     redis_socket_timeout_s: float = 0.1
     redis_connect_timeout_s: float = 0.1
+    redis_retries: int = Field(default=1, ge=0, le=3)
+
+    # Chain cache. Staleness bound for ancestor changes: ttl * (1 + jitter).
+    chain_cache_enabled: bool = True
+    chain_cache_ttl_s: float = Field(default=30.0, gt=0)
+    chain_cache_ttl_jitter: float = Field(default=0.1, ge=0, lt=1)
+    cache_breaker_failures: int = Field(default=5, ge=1)
+    cache_breaker_reset_s: float = Field(default=10.0, gt=0)
+
+    # Sent as Retry-After with 503 responses when MongoDB is unavailable.
+    store_retry_after_s: int = 5
 
     # Kafka / ingestion
     kafka_bootstrap_servers: str = "localhost:9092"

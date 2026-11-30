@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from tests.containers import RedisContainer
+
 pytestmark = pytest.mark.integration
 
 
@@ -30,6 +32,15 @@ async def app_client(**env: str) -> AsyncIterator[AsyncClient]:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@pytest.fixture(autouse=True)
+def _empty_cache(redis_container: RedisContainer) -> None:
+    """Integration tests write to Mongo directly (bypassing ingestion and its
+    cache invalidation), so every test starts with an empty cache."""
+    import redis
+
+    redis.Redis.from_url(redis_container.url()).flushdb()
 
 
 @pytest.fixture

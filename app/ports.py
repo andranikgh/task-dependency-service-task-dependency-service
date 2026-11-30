@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from app.events import Poison, TaskEvent
-from app.models import Task
+from app.models import ChainResponse, Task
 
 
 class TaskRepository(Protocol):
@@ -33,3 +33,13 @@ class TaskRepository(Protocol):
 
 class DeadLetterSink(Protocol):
     async def send(self, poison: Poison) -> None: ...
+
+
+class ChainCache(Protocol):
+    """Never raises: any failure is a cache miss."""
+
+    async def get(self, task_id: str) -> ChainResponse | None: ...
+
+    async def set(self, response: ChainResponse) -> None: ...
+
+    async def invalidate(self, task_ids: Sequence[str]) -> None: ...

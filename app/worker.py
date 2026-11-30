@@ -12,6 +12,7 @@ import logging
 import signal
 
 from app import mongo
+from app.cache import build_cache
 from app.config import Settings
 from app.ingest import build_consumer, run_ingestion, stop_ingestion
 from app.log import configure_logging
@@ -23,8 +24,9 @@ async def main() -> None:
     settings = Settings()
     configure_logging(settings.log_level, settings.log_json)
     client = mongo.create_client(settings)
-    repo = mongo.MongoTaskRepository(mongo.tasks_collection(client, settings))
-    consumer = build_consumer(settings, repo)
+    repo = mongo.create_repository(client, settings)
+    cache = build_cache(settings)  # to invalidate cached chains of ingested tasks
+    consumer = build_consumer(settings, repo, on_written=cache.invalidate)
     task = asyncio.create_task(run_ingestion(consumer, repo))
 
     stop = asyncio.Event()
@@ -38,6 +40,7 @@ async def main() -> None:
     if task not in done:
         log.info("shutdown signal received")
     await stop_ingestion(consumer, task)
+    await cache.close()
     client.close()
     log.info("worker exited")
 

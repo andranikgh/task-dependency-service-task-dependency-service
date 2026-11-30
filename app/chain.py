@@ -14,10 +14,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from app.models import ChainIssue, Task
-from app.ports import TaskRepository
+from app.models import ChainIssue, ChainResponse, Task
+from app.ports import ChainCache, TaskRepository
 
-__all__ = ["ChainIssue", "ChainResult", "assemble", "resolve"]
+__all__ = ["ChainIssue", "ChainResult", "assemble", "dependency_chain", "resolve"]
 
 
 @dataclass(frozen=True)
@@ -81,3 +81,28 @@ async def resolve(
         if not fetched:
             return result  # the frontier task genuinely does not exist (yet)
         known.update((t.id, t) for t in fetched)
+
+
+async def dependency_chain(
+    task_id: str,
+    repo: TaskRepository,
+    cache: ChainCache,
+    *,
+    max_depth: int,
+    segment: int,
+) -> ChainResponse | None:
+    """Cache first; on a miss resolve from the store and cache the result if
+    it is complete. None means the task does not exist."""
+    cached = await cache.get(task_id)
+    if cached is not None:
+        return cached
+    task = await repo.get(task_id)
+    if task is None:
+        return None
+    result = await resolve(repo, task, max_depth=max_depth, segment=segment)
+    response = ChainResponse(
+        task_id=task_id, chain=result.chain, complete=result.complete, issue=result.issue
+    )
+    if response.complete:
+        await cache.set(response)
+    return response
