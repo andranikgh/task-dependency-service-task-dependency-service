@@ -1,0 +1,15 @@
+.git
+.venv
+venv
+.env
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+tests
+bench_targets.json
+bench_results.json
+*.egg-info

@@ -1,4 +1,9 @@
-# Local stack: Kafka (KRaft), MongoDB, Redis.
+# Local stack: Kafka (KRaft), MongoDB, Redis -- plus, behind profiles, the
+# service itself:
+#   docker compose up -d                       infrastructure only (run the app on the host)
+#   docker compose --profile app up -d         + API (consuming in-process)
+#   API_INGEST_ENABLED=false docker compose --profile app --profile workers up -d --scale worker=3
+#                                              + API (read-only) and 3 ingestion workers
 # Host ports come from the environment (or .env), with the README ports as defaults.
 
 x-kafka-image: &kafka-image apache/kafka:4.1.1
@@ -67,6 +72,43 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  api:
+    profiles: ["app"]
+    build: .
+    image: task-dependency-service:local
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    environment: &service-env
+      MONGODB_URL: mongodb://mongo:27017
+      REDIS_URL: redis://redis:6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-tasks.events}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-tasks.events.dlq}
+      INGEST_ENABLED: ${API_INGEST_ENABLED:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on: &service-deps
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    # Longer than INGEST_SHUTDOWN_TIMEOUT_S (8 s) so the in-flight batch commits.
+    stop_grace_period: 15s
+
+  worker:
+    profiles: ["workers"]
+    image: task-dependency-service:local
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *service-env
+      INGEST_ENABLED: "true"
+    depends_on: *service-deps
+    healthcheck:
+      disable: true  # no HTTP server; liveness = the process itself
+    stop_grace_period: 15s
 
 volumes:
   mongo_data:
