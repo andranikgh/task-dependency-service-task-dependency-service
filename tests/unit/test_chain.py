@@ -264,3 +264,14 @@ async def test_resolve_by_id_first_fetch_covers_task_plus_cap_plus_one() -> None
     assert r.issue is ChainIssue.MAX_DEPTH_EXCEEDED
     assert repo.limits == [32]  # the task itself + 30 ancestors + 1
     assert repo.fetch_calls == 1
+
+
+async def test_fetch_budget_shrinks_as_the_chain_grows_towards_the_cap() -> None:
+    repo = RecordingRepo()
+    leaf = linear(repo, 100)
+
+    r = await resolve(repo, leaf, max_depth=30, segment=10)
+
+    assert len(r.chain) == 30
+    assert r.issue is ChainIssue.MAX_DEPTH_EXCEEDED
+    assert repo.limits == [10, 10, 10, 1]  # the last round fetches only the +1 probe
