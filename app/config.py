@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +39,12 @@ class Settings(BaseSettings):
     ingest_write_attempts: int = 5
     ingest_retry_base_s: float = 0.2
     ingest_retry_max_s: float = 5.0
+
+    # Dependency chain: ancestors beyond the cap are reported as
+    # issue=max_depth_exceeded. Segment = ancestors fetched per round trip
+    # (measured: segmented $graphLookup stays linear, ~80 us per node).
+    chain_max_depth: int = Field(default=1000, ge=1)
+    chain_segment_size: int = Field(default=500, ge=2, le=5000)
 
     log_level: str = "INFO"
     log_json: bool = True

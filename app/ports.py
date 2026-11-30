@@ -20,6 +20,12 @@ class TaskRepository(Protocol):
     async def upsert_many(self, events: Sequence[TaskEvent]) -> None:
         """Idempotent: writing the same event again leaves the store unchanged."""
 
+    async def fetch_ancestors(self, first_id: str, *, limit: int) -> list[Task]:
+        """The task `first_id` plus its ancestors, at most `limit` tasks in
+        total, in no particular order. Empty if `first_id` does not exist.
+        Must terminate on cyclic data."""
+        ...
+
     async def ensure_indexes(self) -> None: ...
 
     async def ping(self) -> None: ...

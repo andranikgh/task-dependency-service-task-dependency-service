@@ -265,20 +265,25 @@ def build_consumer(
     return TaskEventConsumer(settings, make_processor)
 
 
-async def run_ingestion(consumer: TaskEventConsumer, repo: TaskRepository) -> None:
-    """Make sure the unique index exists (so concurrent upserts can never
-    duplicate a task), then consume until stopped. Mongo being down only
-    delays the start; it never crashes the process."""
+async def ensure_indexes_with_retry(repo: TaskRepository) -> None:
+    """Retry until the indexes exist. Mongo being down only delays this; it
+    never crashes the process."""
     attempt = 0
     while True:
         try:
             await repo.ensure_indexes()
-            break
+            return
         except Exception:
             attempt += 1
             delay = backoff_delay(min(attempt, 6), 0.5, 10.0)
-            log.warning("cannot ensure indexes yet; ingestion waits", extra={"retry_in_s": delay})
+            log.warning("cannot ensure indexes yet", extra={"retry_in_s": round(delay, 2)})
             await asyncio.sleep(delay)
+
+
+async def run_ingestion(consumer: TaskEventConsumer, repo: TaskRepository) -> None:
+    """Consume only once the unique index exists, so concurrent upserts can
+    never duplicate a task."""
+    await ensure_indexes_with_retry(repo)
     await consumer.run()
 
 

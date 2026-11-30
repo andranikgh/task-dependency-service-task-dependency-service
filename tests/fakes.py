@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Sequence
 
 from app.events import Poison, TaskEvent
@@ -12,6 +13,13 @@ class InMemoryRepo:
     def __init__(self) -> None:
         self.tasks: dict[str, Task] = {}
         self.upsert_calls = 0
+        self.fetch_calls = 0
+        self._rng = random.Random(0)
+
+    def add(self, task_id: str, parent: str | None = None, title: str | None = None) -> Task:
+        task = Task(id=task_id, title=title or task_id.upper(), parent_task_id=parent)
+        self.tasks[task_id] = task
+        return task
 
     async def get(self, task_id: str) -> Task | None:
         return self.tasks.get(task_id)
@@ -20,6 +28,23 @@ class InMemoryRepo:
         self.upsert_calls += 1
         for e in events:
             self.tasks[e.id] = Task(id=e.id, title=e.title, parent_task_id=e.parent_task_id)
+
+    async def fetch_ancestors(self, first_id: str, *, limit: int) -> list[Task]:
+        """Same contract as the Mongo version, including "no particular
+        order": the result is shuffled so callers cannot depend on it."""
+        out: list[Task] = []
+        seen: set[str] = set()
+        cur: str | None = first_id
+        while cur is not None and cur not in seen and len(out) < limit:
+            task = self.tasks.get(cur)
+            if task is None:
+                break
+            out.append(task)
+            seen.add(cur)
+            cur = task.parent_task_id
+        self.fetch_calls += 1
+        self._rng.shuffle(out)
+        return out
 
     async def ensure_indexes(self) -> None:
         pass

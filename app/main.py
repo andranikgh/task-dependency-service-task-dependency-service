@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -10,7 +11,13 @@ from fastapi import FastAPI
 
 from app import mongo
 from app.config import Settings
-from app.ingest import ConsumerState, build_consumer, run_ingestion, stop_ingestion
+from app.ingest import (
+    ConsumerState,
+    build_consumer,
+    ensure_indexes_with_retry,
+    run_ingestion,
+    stop_ingestion,
+)
 from app.log import configure_logging
 from app.routes.tasks import router as tasks_router
 
@@ -36,13 +43,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Ingestion runs in the background: the API boots and serves reads even
     # when Kafka or Mongo are unreachable.
     consumer = build_consumer(settings, repo) if settings.ingest_enabled else None
-    ingest_task = asyncio.create_task(run_ingestion(consumer, repo)) if consumer else None
+    background = asyncio.create_task(
+        run_ingestion(consumer, repo) if consumer else ensure_indexes_with_retry(repo)
+    )
     app.state.consumer = consumer
     try:
         yield
     finally:
-        if consumer and ingest_task:
-            await stop_ingestion(consumer, ingest_task)
+        if consumer:
+            await stop_ingestion(consumer, background)
+        else:
+            background.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await background
         await redis_client.aclose()
         mongo_client.close()
 
