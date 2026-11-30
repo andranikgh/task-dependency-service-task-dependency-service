@@ -89,7 +89,7 @@ def test_blank_parent_is_normalized_to_root(blank: str) -> None:
 
 
 def test_unicode_and_long_values_are_accepted_verbatim() -> None:
-    title = "Überprüfung ✅ " * 1000
+    title = "Überprüfung ✅ " * 140  # 1960 characters: within the bound
     e = parse(rec({"id": "проект-42", "title": title}))
 
     assert isinstance(e, TaskEvent)
@@ -101,3 +101,59 @@ def test_poison_error_names_the_root_when_the_payload_is_not_an_object() -> None
 
     assert isinstance(result, Poison)
     assert result.error.startswith("<root>")
+
+
+@pytest.mark.parametrize(
+    ("event", "field"),
+    [
+        ({"id": "a", "title": "x" * 2001}, "title"),
+        ({"id": "a" * 513, "title": "x"}, "id"),
+        ({"id": "a", "title": "x", "parent_task_id": "p" * 513}, "parent_task_id"),
+        ({"id": "a", "title": "x", "version": -1}, "version"),
+        ({"id": "a", "title": "x", "version": "7"}, "version"),
+    ],
+)
+def test_out_of_bounds_events_are_poison_with_the_reason(
+    event: dict[str, object], field: str
+) -> None:
+    result = parse(rec(event))
+
+    assert isinstance(result, Poison)
+    assert result.error.startswith(field)
+
+
+def test_bounds_are_inclusive() -> None:
+    e = parse(rec({"id": "a" * 512, "title": "x" * 2000, "version": 0}))
+
+    assert isinstance(e, TaskEvent)
+
+
+def test_plan_batch_keeps_the_highest_version_regardless_of_order() -> None:
+    batch = plan_batch(
+        [
+            rec({"id": "a", "title": "v3", "version": 3}, 0),
+            rec({"id": "a", "title": "v1", "version": 1}, 1),  # late replay of an old version
+            rec({"id": "a", "title": "v2", "version": 2}, 2),
+        ]
+    )
+
+    assert [(e.title, e.version) for e in batch.events] == [("v3", 3)]
+
+
+def test_plan_batch_without_versions_keeps_arrival_order() -> None:
+    batch = plan_batch(
+        [rec({"id": "a", "title": "first", "version": 9}, 0), rec({"id": "a", "title": "last"}, 1)]
+    )
+
+    assert [e.title for e in batch.events] == ["last"]
+
+
+def test_an_equal_version_is_a_replay_and_keeps_the_first() -> None:
+    batch = plan_batch(
+        [
+            rec({"id": "a", "title": "first", "version": 5}, 0),
+            rec({"id": "a", "title": "again", "version": 5}, 1),
+        ]
+    )
+
+    assert [e.title for e in batch.events] == ["first"]

@@ -217,3 +217,48 @@ async def test_concurrent_upserts_of_the_same_new_id_never_duplicate(
         events = [TaskEvent(id=tid, title=f"w{i}") for i in range(25)]
         await asyncio.gather(*(repo.upsert_many([e]) for e in events))
         assert await count(mongo_db, id=tid) == 1
+
+
+async def _doc(mongo_db: Any, tid: str) -> dict[str, Any]:
+    doc: dict[str, Any] = await mongo_db["tasks"].find_one({"id": tid}, {"_id": 0})
+    return doc
+
+
+async def test_versioned_replay_of_an_older_event_never_reverts_a_newer_one(
+    repo: MongoTaskRepository, mongo_db: Any
+) -> None:
+    await repo.upsert_many([TaskEvent(id="v", title="new", parent_task_id="p2", version=2)])
+    await repo.upsert_many([TaskEvent(id="v", title="old", parent_task_id="p1", version=1)])
+    await repo.upsert_many([TaskEvent(id="v", title="same version", version=2)])
+
+    assert await _doc(mongo_db, "v") == {
+        "id": "v",
+        "title": "new",
+        "parent_task_id": "p2",
+        "version": 2,
+    }
+    assert await count(mongo_db, id="v") == 1
+
+
+async def test_unversioned_events_keep_last_write_wins(
+    repo: MongoTaskRepository, mongo_db: Any
+) -> None:
+    await repo.upsert_many([TaskEvent(id="u", title="versioned", version=5)])
+    await repo.upsert_many([TaskEvent(id="u", title="unversioned")])
+
+    assert (await _doc(mongo_db, "u"))["title"] == "unversioned"
+
+
+async def test_concurrent_versions_of_a_new_id_converge_to_the_highest(
+    repo: MongoTaskRepository, mongo_db: Any
+) -> None:
+    """The insert race on a brand-new id: losers get E11000 and are re-checked
+    as plain updates, so the highest version wins whatever the interleaving."""
+    for round_ in range(10):
+        tid = f"vr-{round_}"
+        events = [TaskEvent(id=tid, title=f"v{v}", version=v) for v in range(25)]
+        await asyncio.gather(*(repo.upsert_many([e]) for e in reversed(events)))
+
+        doc = await _doc(mongo_db, tid)
+        assert (doc["title"], doc["version"]) == ("v24", 24)
+        assert await count(mongo_db, id=tid) == 1

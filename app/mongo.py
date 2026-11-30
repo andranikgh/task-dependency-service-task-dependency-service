@@ -11,7 +11,7 @@ from typing import Any
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
 from pydantic import ValidationError
 from pymongo import ASCENDING, UpdateOne
-from pymongo.errors import ConnectionFailure, ExecutionTimeout, OperationFailure
+from pymongo.errors import BulkWriteError, ConnectionFailure, ExecutionTimeout, OperationFailure
 
 from app.config import Settings
 from app.errors import IndexBuildBlocked, StoreUnavailable
@@ -28,6 +28,18 @@ _RESULT_TOO_LARGE = {10334, 17419, 40099}
 # data, conflicting index options/specs, missing privileges.
 _PERMANENT_INDEX_ERRORS = {11000, 85, 86, 13}
 _TASK_FIELDS = {"_id": 0, "id": 1, "title": 1, "parent_task_id": 1}
+
+
+_DUPLICATE_KEY = 11000
+
+
+def _upsert(e: TaskEvent, *, upsert: bool) -> UpdateOne:
+    fields: dict[str, Any] = {"id": e.id, "title": e.title, "parent_task_id": e.parent_task_id}
+    flt: dict[str, Any] = {"id": e.id}
+    if e.version is not None:
+        fields["version"] = e.version
+        flt["$or"] = [{"version": {"$lt": e.version}}, {"version": {"$exists": False}}]
+    return UpdateOne(flt, {"$set": fields}, upsert=upsert)
 
 
 def _valid_task(doc: dict[str, Any]) -> Task | None:
@@ -116,22 +128,34 @@ class MongoTaskRepository:
 
         The caller deduplicates ids within a batch, so the order of operations
         inside the bulk write does not matter. The unique index on `id` means
-        concurrent upserts of the same new id can never create a duplicate:
-        the loser of the race gets E11000, which the server retries as an
-        update (MongoDB >= 4.2; covered by an integration test).
+        a duplicate document can never be created.
+
+        Versioned events only apply over a lower (or absent) stored version.
+        When a newer version is stored, the filter does not match, the upsert
+        tries to insert, and the unique index rejects it (E11000). Those ops are
+        re-checked as plain updates: a match means it was a race on a new id
+        (the write applies), no match means the event is stale (dropped).
         """
         if not events:
             return
-        ops = [
-            UpdateOne(
-                {"id": e.id},
-                {"$set": {"id": e.id, "title": e.title, "parent_task_id": e.parent_task_id}},
-                upsert=True,
-            )
-            for e in events
-        ]
+        ops = [_upsert(e, upsert=True) for e in events]
         async with _unavailable_on_outage(self._timeout_s):
-            await self._col.bulk_write(ops, ordered=False)
+            try:
+                await self._col.bulk_write(ops, ordered=False)
+            except BulkWriteError as exc:
+                errors = exc.details.get("writeErrors", [])
+                if any(err.get("code") != _DUPLICATE_KEY for err in errors):
+                    raise
+                recheck = [events[err["index"]] for err in errors]
+                result = await self._col.bulk_write(
+                    [_upsert(e, upsert=False) for e in recheck], ordered=False
+                )
+                stale = len(recheck) - result.matched_count
+                if stale:
+                    log.info(
+                        "stale versioned events ignored",
+                        extra={"count": stale, "task_ids": [e.id for e in recheck][:20]},
+                    )
 
     async def fetch_ancestors(self, first_id: str, *, limit: int) -> list[Task]:
         """One round trip: `$match` the first task by `id`, then `$graphLookup`

@@ -1,7 +1,7 @@
 """Publish task events to Kafka (keyed by task id).
 
 Examples:
-  python -m scripts.produce_events one --id t1 --title "Design" [--parent t0]
+  python -m scripts.produce_events one --id t1 --title "Design" [--parent t0] [--version 3]
   python -m scripts.produce_events file events.json
   python -m scripts.produce_events raw 'not json'              # a poison message
   python -m scripts.produce_events scenario chain --n 5
@@ -144,6 +144,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     one.add_argument("--id", required=True)
     one.add_argument("--title", required=True)
     one.add_argument("--parent", default=None)
+    one.add_argument("--version", type=int, default=None, help="optional event version")
 
     f = sub.add_parser("file", help="a JSON file holding a list of events")
     f.add_argument("path")
@@ -164,6 +165,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     messages: list[tuple[bytes | None, bytes]]
     if args.cmd == "one":
         events = [{"id": args.id, "title": args.title, "parent_task_id": args.parent}]
+        if args.version is not None:
+            events[0]["version"] = args.version
         messages = encode(events)
     elif args.cmd == "file":
         with open(args.path) as fh:

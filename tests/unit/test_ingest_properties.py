@@ -54,3 +54,38 @@ def test_replaying_the_whole_stream_changes_nothing(
         return {k: (t.title, t.parent_task_id) for k, t in repo.tasks.items()}
 
     assert asyncio.run(ingest(1)) == asyncio.run(ingest(times))
+
+
+versioned = st.fixed_dictionaries(
+    {
+        "id": ids,
+        "title": st.text(max_size=5),
+        "parent_task_id": st.one_of(st.none(), ids),
+        "version": st.integers(0, 3),  # small range: ties are frequent
+    }
+)
+
+
+@settings(max_examples=300, deadline=None)
+@given(stream=st.lists(versioned, max_size=40), cuts=st.lists(st.integers(0, 40), max_size=6))
+def test_versioned_stream_converges_to_the_highest_version_per_id(
+    stream: list[dict[str, object]], cuts: list[int]
+) -> None:
+    """Old versions replayed in any order, any batching, never win."""
+    repo = InMemoryRepo()
+    proc = BatchProcessor(repo, ListDLQ(), attempts=1, base_s=0, max_s=0)
+    recs = [Record("t", 0, i, None, json.dumps(e).encode()) for i, e in enumerate(stream)]
+    bounds = sorted({0, len(recs), *(c for c in cuts if c <= len(recs))})
+
+    async def run() -> None:
+        for lo, hi in itertools.pairwise(bounds):
+            await proc.process(recs[lo:hi])
+
+    asyncio.run(run())
+
+    best: dict[object, dict[str, object]] = {}
+    for e in stream:  # highest version wins; a tie keeps the earlier event
+        if e["id"] not in best or e["version"] > best[e["id"]]["version"]:  # type: ignore[operator]
+            best[e["id"]] = e
+    expected = {k: (e["title"], e["parent_task_id"]) for k, e in best.items()}
+    assert {k: (t.title, t.parent_task_id) for k, t in repo.tasks.items()} == expected

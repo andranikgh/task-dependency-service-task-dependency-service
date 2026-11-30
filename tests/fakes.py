@@ -13,6 +13,7 @@ from app.models import Task
 class InMemoryRepo:
     def __init__(self) -> None:
         self.tasks: dict[str, Task] = {}
+        self.versions: dict[str, int] = {}
         self.upsert_calls = 0
         self.fetch_calls = 0
         self._rng = random.Random(0)
@@ -26,9 +27,15 @@ class InMemoryRepo:
         return self.tasks.get(task_id)
 
     async def upsert_many(self, events: Sequence[TaskEvent]) -> None:
+        """Same semantics as MongoTaskRepository, versions included."""
         self.upsert_calls += 1
         for e in events:
+            stored = self.versions.get(e.id)
+            if e.version is not None and stored is not None and e.version <= stored:
+                continue  # stale versioned event
             self.tasks[e.id] = Task(id=e.id, title=e.title, parent_task_id=e.parent_task_id)
+            if e.version is not None:
+                self.versions[e.id] = e.version
 
     async def fetch_ancestors(self, first_id: str, *, limit: int) -> list[Task]:
         """Same contract as the Mongo version, including "no particular
