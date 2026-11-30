@@ -6,7 +6,7 @@ COMPOSE ?= docker compose
 install:
 	python3 -m venv .venv
 	$(PY) -m pip install -U pip
-	$(PY) -m pip install -e ".[dev]"
+	$(PY) -m pip install -c constraints.txt -e ".[dev]"
 
 lint:
 	$(PY) -m ruff check .
