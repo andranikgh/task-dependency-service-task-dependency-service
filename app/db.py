@@ -1,10 +1,9 @@
-"""Backwards-compatible module-level clients.
+"""Module-level clients for code that imports `mongo_client`, `db`,
+`tasks_collection` or `redis_client` from here.
 
-The application no longer uses these: it creates its clients in the FastAPI
-lifespan (see app.main). They remain for any code or harness that imports
-`mongo_client`, `db`, `tasks_collection` or `redis_client` from here. They
-are now created lazily on first access instead of at import time, using the
-same configured timeouts.
+The application itself does not use them: it creates its clients in the
+FastAPI lifespan (see app.main). These are created lazily on first access,
+not at import time, with the same configured timeouts.
 """
 
 from __future__ import annotations

@@ -55,7 +55,8 @@ async def test_event_from_stream_is_readable_via_get_task(
     topic: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """AC1, end to end through the real app and its in-process consumer."""
+    """An ingested task can be read back, end to end through the real app
+    and its in-process consumer."""
     monkeypatch.setenv("INGEST_ENABLED", "true")
     monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", kafka_bootstrap)
     monkeypatch.setenv("KAFKA_TOPIC", topic)

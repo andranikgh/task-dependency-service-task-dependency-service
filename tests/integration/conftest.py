@@ -13,7 +13,9 @@ pytestmark = pytest.mark.integration
 
 
 @asynccontextmanager
-async def app_client(**env: str) -> AsyncIterator[AsyncClient]:
+async def app_client(
+    *, raise_app_exceptions: bool = True, **env: str
+) -> AsyncIterator[AsyncClient]:
     """The real app, lifespan running, with extra env applied for its
     lifetime. The app module is imported lazily so the env is set first."""
     from app.main import app
@@ -23,7 +25,10 @@ async def app_client(**env: str) -> AsyncIterator[AsyncClient]:
     try:
         async with (
             app.router.lifespan_context(app),
-            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client,
+            AsyncClient(
+                transport=ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions),
+                base_url="http://test",
+            ) as client,
         ):
             yield client
     finally:

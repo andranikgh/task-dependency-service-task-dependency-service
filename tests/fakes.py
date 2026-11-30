@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from app.events import Poison, TaskEvent
 from app.models import Task
@@ -78,3 +79,14 @@ class ListDLQ:
             self.failures -= 1
             raise ConnectionError("kafka blip")
         self.sent.append(poison)
+
+
+async def wait_until(cond: Callable[[], bool], within_s: float = 5.0) -> None:
+    """Poll a condition in tests (event-driven waiting is not available on the
+    fakes); fails loudly instead of hanging."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within_s
+    while not cond():
+        if loop.time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.001)

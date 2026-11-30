@@ -10,7 +10,13 @@ from httpx import AsyncClient
 
 from scripts.produce_events import chain, cycle
 from tests.integration.conftest import app_client
-from tests.integration.helpers import create_topics, eventually, produce, uid
+from tests.integration.helpers import (
+    committed_offsets,
+    create_topics,
+    eventually,
+    produce,
+    uid,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -20,17 +26,32 @@ async def stack(
     service_env: None, mongo_db: Any, kafka_bootstrap: str
 ) -> AsyncIterator[tuple[AsyncClient, str]]:
     topic = uid("e2e")
+    group = uid("group")
     await create_topics(kafka_bootstrap, topic, f"{topic}.dlq")
     async with app_client(
         INGEST_ENABLED="true",
         KAFKA_BOOTSTRAP_SERVERS=kafka_bootstrap,
         KAFKA_TOPIC=topic,
         KAFKA_DLQ_TOPIC=f"{topic}.dlq",
-        KAFKA_GROUP_ID=uid("group"),
+        KAFKA_GROUP_ID=group,
         KAFKA_METADATA_MAX_AGE_MS="1000",
         INGEST_POLL_TIMEOUT_MS="200",
     ) as api:
+        GROUPS[topic] = group
         yield api, topic
+
+
+GROUPS: dict[str, str] = {}
+
+
+async def all_consumed(bootstrap: str, topic: str, n: int) -> None:
+    """Wait until the app's consumer group has committed `n` records."""
+
+    async def done() -> bool:
+        offsets = await committed_offsets(bootstrap, GROUPS[topic])
+        return sum(offsets.values()) >= n
+
+    await eventually(done)
 
 
 async def chain_of(api: AsyncClient, task_id: str) -> dict[str, Any]:
@@ -79,13 +100,13 @@ async def test_replayed_events_give_an_identical_result(
     api, topic = stack
     events = chain("rep", 6)
     await produce(kafka_bootstrap, topic, events)
-    await wait_for_task(api, "rep-5")
+    await all_consumed(kafka_bootstrap, topic, len(events))
     first = await chain_of(api, "rep-5")
 
     await produce(kafka_bootstrap, topic, events * 3)
-    marker = {"id": "rep-marker", "title": "sent after the replays"}
-    await produce(kafka_bootstrap, topic, [marker])
-    await wait_for_task(api, "rep-marker")
+    # Every replay is consumed and committed (they span several partitions,
+    # so waiting for one id or a marker event would not prove that).
+    await all_consumed(kafka_bootstrap, topic, len(events) * 4)
 
     assert await chain_of(api, "rep-5") == first
     assert first["complete"] is True
@@ -97,9 +118,9 @@ async def test_cycle_scenario_never_hangs_or_errors(
     stack: tuple[AsyncClient, str], kafka_bootstrap: str
 ) -> None:
     api, topic = stack
-    await produce(kafka_bootstrap, topic, cycle("cyc"))
-    await wait_for_task(api, "cyc-below")
-    await wait_for_task(api, "cyc-self")
+    events = cycle("cyc")
+    await produce(kafka_bootstrap, topic, events)
+    await all_consumed(kafka_bootstrap, topic, len(events))
 
     below = await chain_of(api, "cyc-below")
     selfp = await chain_of(api, "cyc-self")

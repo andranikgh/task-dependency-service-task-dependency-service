@@ -18,7 +18,8 @@ import random
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TypeVar
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 import redis.asyncio as redis
 from redis.asyncio.retry import Retry
@@ -68,6 +69,11 @@ class CircuitBreaker:
             return True
         return False
 
+    def release_probe(self) -> None:
+        """The call was abandoned (cancelled) before it said anything about
+        Redis' health: free the half-open slot so the next call can probe."""
+        self._probing = False
+
     def success(self) -> None:
         if self._opened_at is not None:
             log.info("cache circuit closed")
@@ -84,16 +90,34 @@ class CircuitBreaker:
             self._opened_at = self._clock()
 
 
+@dataclass(frozen=True)
+class CacheLookup:
+    """A cached chain (or None on a miss), plus the task's invalidation
+    generation as read *together with it*. Passing the token back to `set`
+    makes the write conditional: it is skipped if the task was invalidated
+    in between (a concurrent ingest), so a stale chain is never written back.
+
+    `raw` is the response body exactly as it will be sent, so a hit is
+    served without parsing or re-serializing it."""
+
+    raw: bytes | None
+    token: str | None = None
+
+    @property
+    def response(self) -> ChainResponse | None:
+        return None if self.raw is None else ChainResponse.model_validate_json(self.raw)
+
+
 class NullChainCache:
     state = "disabled"
 
     def __init__(self) -> None:
         self.stats: Counter[str] = Counter()
 
-    async def get(self, task_id: str) -> ChainResponse | None:
-        return None
+    async def get(self, task_id: str) -> CacheLookup:
+        return CacheLookup(None)
 
-    async def set(self, response: ChainResponse) -> None:
+    def set(self, response: ChainResponse, body: bytes, token: str | None) -> None:
         return None
 
     async def invalidate(self, task_ids: Sequence[str]) -> None:
@@ -106,6 +130,19 @@ class NullChainCache:
         return None
 
 
+# Write the chain only if the task's generation is still the one read with
+# the lookup ("" = no generation key existed).
+_SET_IF_GENERATION = """
+local current = redis.call('GET', KEYS[2])
+if (current == false and ARGV[2] == '') or current == ARGV[2] then
+  return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[3])
+end
+return 0
+"""
+# Generation keys only need to outlive any in-flight request.
+_GENERATION_TTL_S = 24 * 3600
+
+
 class RedisChainCache:
     def __init__(
         self,
@@ -116,59 +153,113 @@ class RedisChainCache:
         max_depth: int,
         breaker: CircuitBreaker,
         op_timeout_s: float,
+        max_bytes: int = 1_000_000,
+        max_pending_writes: int = 64,
     ) -> None:
         self._r = client
         self._ttl_s = ttl_s
         self._jitter = jitter
-        # The cap is part of the key: a chain cached as "complete" under a
-        # larger cap must not be served after the cap is lowered.
-        self._prefix = f"chain:v1:{max_depth}:"
+        self._max_depth = max_depth
         self._breaker = breaker
         self._op_timeout_s = op_timeout_s
+        self._max_bytes = max_bytes
+        self._max_pending = max_pending_writes
+        self._pending: set[asyncio.Task[None]] = set()
+        self._set_if_generation = client.register_script(_SET_IF_GENERATION)
         self.stats: Counter[str] = Counter()
 
     @property
     def state(self) -> str:
         return self._breaker.state.value
 
-    def key(self, task_id: str) -> str:
-        return self._prefix + task_id
+    @staticmethod
+    def key(task_id: str) -> str:
+        # The depth cap is deliberately NOT part of the key: a complete chain
+        # of n ancestors is the right answer under any cap >= n, and API and
+        # worker processes must agree on keys even if their caps differ.
+        # Value: b"<chain length>|<response JSON>".
+        return f"chain:v3:{task_id}"
+
+    @staticmethod
+    def generation_key(task_id: str) -> str:
+        return f"chain:gen:{task_id}"
 
     def ttl_ms(self) -> int:
         spread = self._ttl_s * self._jitter
         return max(1, int(1000 * random.uniform(self._ttl_s - spread, self._ttl_s + spread)))
 
-    async def get(self, task_id: str) -> ChainResponse | None:
-        raw: bytes | str | None = await self._call(
-            "get", lambda: self._r.get(self.key(task_id)), task_id=task_id
+    async def get(self, task_id: str) -> CacheLookup:
+        got: list[Any] | None = await self._call(
+            "get",
+            lambda: self._r.mget([self.key(task_id), self.generation_key(task_id)]),
+            task_id=task_id,
         )
-        if raw is None:
-            if self._breaker.state is BreakerState.CLOSED:
-                self.stats["miss"] += 1
-            return None
-        try:
-            resp = ChainResponse.model_validate_json(raw)
-        except ValueError:
+        if got is None:  # error or breaker open: already counted
+            return CacheLookup(None)
+        value, generation = got
+        token = "" if generation is None else _text(generation)
+        if value is None:
+            self.stats["miss"] += 1
+            return CacheLookup(None, token)
+        length, sep, body = _bytes(value).partition(b"|")
+        if not sep or not length.isdigit() or not body.startswith(b"{"):
             self.stats["error"] += 1
             log.warning("corrupt cache entry ignored", extra={"task_id": task_id})
-            return None
+            return CacheLookup(None, token)
+        if int(length) > self._max_depth:
+            # Cached under a larger cap: under this cap the answer is truncated.
+            self.stats["miss"] += 1
+            return CacheLookup(None, token)
         self.stats["hit"] += 1
-        return resp
+        return CacheLookup(body, token)
 
-    async def set(self, response: ChainResponse) -> None:
-        if not response.complete:
+    def set(self, response: ChainResponse, body: bytes, token: str | None) -> None:
+        """Cache a chain (`body` = its serialized JSON) in the background: the
+        response never waits for Redis, so a slow-but-up Redis does not add
+        latency to misses."""
+        if not response.complete or token is None:
             return  # incomplete chains may complete at any moment: never cached
-        await self._call(
+        payload = f"{len(response.chain)}|".encode() + body
+        if len(payload) > self._max_bytes:
+            self.stats["too_large"] += 1
+            return
+        if len(self._pending) >= self._max_pending:
+            self.stats["write_dropped"] += 1
+            return
+        task = asyncio.create_task(self._write(response.task_id, payload, token))
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def _write(self, task_id: str, payload: bytes, token: str) -> None:
+        written = await self._call(
             "set",
-            lambda: self._r.set(
-                self.key(response.task_id), response.model_dump_json(), px=self.ttl_ms()
+            lambda: self._set_if_generation(
+                keys=[self.key(task_id), self.generation_key(task_id)],
+                args=[payload, token, self.ttl_ms()],
             ),
-            task_id=response.task_id,
+            task_id=task_id,
         )
+        if written == 0:
+            self.stats["stale_write_skipped"] += 1
+
+    async def flush(self) -> None:
+        """Wait for background writes (tests and shutdown)."""
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
 
     async def invalidate(self, task_ids: Sequence[str]) -> None:
-        if task_ids:
-            await self._call("invalidate", lambda: self._r.delete(*map(self.key, task_ids)))
+        if not task_ids:
+            return
+
+        async def run() -> None:
+            async with self._r.pipeline(transaction=False) as pipe:
+                for tid in task_ids:
+                    pipe.delete(self.key(tid))
+                    pipe.incr(self.generation_key(tid))
+                    pipe.expire(self.generation_key(tid), _GENERATION_TTL_S)
+                await pipe.execute()
+
+        await self._call("invalidate", run)
 
     async def ping(self) -> bool:
         try:
@@ -178,6 +269,7 @@ class RedisChainCache:
             return False
 
     async def close(self) -> None:
+        await self.flush()
         await self._r.aclose()
 
     async def _call(self, op: str, fn: Callable[[], Awaitable[T]], **ctx: object) -> T | None:
@@ -187,6 +279,9 @@ class RedisChainCache:
         try:
             async with asyncio.timeout(self._op_timeout_s):
                 result = await fn()
+        except asyncio.CancelledError:
+            self._breaker.release_probe()
+            raise
         except Exception as exc:
             self._breaker.failure()
             self.stats["error"] += 1
@@ -194,6 +289,14 @@ class RedisChainCache:
             return None
         self._breaker.success()
         return result
+
+
+def _text(value: bytes | str) -> str:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+def _bytes(value: bytes | str) -> bytes:
+    return value if isinstance(value, bytes) else value.encode()
 
 
 def build_cache(settings: Settings) -> RedisChainCache | NullChainCache:
@@ -214,4 +317,5 @@ def build_cache(settings: Settings) -> RedisChainCache | NullChainCache:
         # Hard cap per operation, whatever the client's retry/timeout config does.
         op_timeout_s=(settings.redis_retries + 1)
         * (settings.redis_socket_timeout_s + settings.redis_connect_timeout_s),
+        max_bytes=settings.chain_cache_max_bytes,
     )

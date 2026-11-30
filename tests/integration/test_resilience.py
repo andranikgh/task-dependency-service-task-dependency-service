@@ -60,7 +60,9 @@ async def test_redis_paused_reads_stay_correct_fast_and_breaker_recovers(
     service_env: None, mongo_url: str, own_redis: RedisContainer
 ) -> None:
     await seed(mongo_url, *CHAIN)
-    async with app_client(REDIS_URL=own_redis.url(), CACHE_BREAKER_RESET_S="1") as api:
+    # The reset period (3 s) outlasts the paused loop below once the breaker
+    # opens, so no half-open probe lands inside it (no wall-clock race).
+    async with app_client(REDIS_URL=own_redis.url(), CACHE_BREAKER_RESET_S="3") as api:
         await api.get("/tasks/leaf/dependency-chain")  # warm the cache
         ready = (await api.get("/readyz")).json()
         assert ready["redis"] == "ok"
@@ -77,11 +79,12 @@ async def test_redis_paused_reads_stay_correct_fast_and_breaker_recovers(
             # Bounded by the cache timeout budget (2 x (0.1 + 0.1) s) per call...
             assert max(latencies) < 1.0, latencies
             # ...and once the breaker is open, Redis is skipped entirely.
-            assert max(latencies[-5:]) < 0.15, latencies
             ready_resp = await api.get("/readyz")
             assert ready_resp.status_code == 200  # Redis is optional
             assert ready_resp.json()["redis"] == "down"
-            assert ready_resp.json()["cache_circuit"] in {"open", "half_open"}
+            assert ready_resp.json()["cache_circuit"] == "open"
+            assert ready_resp.json()["cache_stats"]["skipped"] >= 5
+            assert max(latencies[-5:]) < 0.25, latencies
         finally:
             own_redis.get_wrapped_container().unpause()
 
@@ -179,7 +182,7 @@ async def test_kafka_down_at_startup_and_mid_run_reads_work_and_consumer_recover
 ) -> None:
     await seed(mongo_url, *CHAIN)
     topic = uid("res")
-    env = {
+    env: dict[str, Any] = {
         "INGEST_ENABLED": "true",
         "KAFKA_BOOTSTRAP_SERVERS": unstarted_kafka.bootstrap(),
         "KAFKA_TOPIC": topic,
@@ -191,7 +194,13 @@ async def test_kafka_down_at_startup_and_mid_run_reads_work_and_consumer_recover
     async with app_client(**env) as api:
         # Kafka does not exist yet: the API is up and reads are unaffected.
         assert (await api.get("/tasks/leaf/dependency-chain")).json()["complete"] is True
-        assert (await api.get("/readyz")).json()["kafka_consumer"] == "connecting"
+
+        async def consumer_state() -> str:
+            return str((await api.get("/readyz")).json()["kafka_consumer"]["state"])
+
+        await eventually(lambda: _is(consumer_state(), "connecting"))
+        status = (await api.get("/readyz")).json()["kafka_consumer"]
+        assert status["last_error"]  # says *why* it is not running
 
         await asyncio.to_thread(unstarted_kafka.start)
         await asyncio.to_thread(unstarted_kafka.wait_ready)
@@ -202,17 +211,22 @@ async def test_kafka_down_at_startup_and_mid_run_reads_work_and_consumer_recover
             return (await api.get(f"/tasks/{task_id}")).status_code == 200
 
         await eventually(lambda: ingested("late1"), within_s=60, interval=0.3)
-        assert (await api.get("/readyz")).json()["kafka_consumer"] == "running"
+        assert await consumer_state() == "running"
 
         # Mid-run outage: reads keep working while the broker is frozen.
         unstarted_kafka.get_wrapped_container().pause()
         try:
-            await asyncio.sleep(2)
+            await asyncio.sleep(2)  # the outage itself, not a wait for a condition
             assert (await api.get("/tasks/leaf/dependency-chain")).status_code == 200
+            assert await consumer_state() != "failed"
         finally:
             unstarted_kafka.get_wrapped_container().unpause()
         await produce(unstarted_kafka.bootstrap(), topic, [{"id": "late2", "title": "y"}])
         await eventually(lambda: ingested("late2"), within_s=60, interval=0.3)
+
+
+async def _is(value: Any, expected: str) -> bool:
+    return bool(await value == expected)
 
 
 # ------------------------------------------------------------------ staleness

@@ -1,6 +1,6 @@
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 
 from app.chain import dependency_chain
 from app.deps import AppSettings, Cache, Repo
@@ -29,25 +29,29 @@ async def get_task(task_id: str, repo: Repo) -> Task:
 
 
 @router.get(
-    "/{task_id}/dependency-chain",
+    # `:path` so that ids containing "/" are readable here too (the plain
+    # converter cannot match them). GET /tasks/{task_id} is left unchanged.
+    "/{task_id:path}/dependency-chain",
     response_model=ChainResponse,
     responses=NOT_FOUND,
     summary="Full ordered dependency chain of a task",
 )
 async def get_dependency_chain(
     task_id: str, repo: Repo, cache: Cache, settings: AppSettings
-) -> ChainResponse:
+) -> Response:
     """Every task `task_id` depends on: its direct dependency first, then that
     task's dependency, and so on up to the root. A root task returns an empty,
     complete chain. Never fails on bad data (cycles) or partial data (an
     ancestor that has not arrived yet): see `complete` / `issue`."""
-    response = await dependency_chain(
+    body = await dependency_chain(
         task_id,
         repo,
         cache,
         max_depth=settings.chain_max_depth,
         segment=settings.chain_segment_size,
     )
-    if response is None:
+    if body is None:
         raise HTTPException(status_code=404, detail="Task not found")
-    return response
+    # Already-serialized ChainResponse JSON: sent as is (no second validation
+    # and serialization pass). `response_model` above still documents it.
+    return Response(content=body, media_type="application/json")

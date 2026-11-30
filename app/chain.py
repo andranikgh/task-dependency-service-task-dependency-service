@@ -17,7 +17,14 @@ from dataclasses import dataclass, field
 from app.models import ChainIssue, ChainResponse, Task
 from app.ports import ChainCache, TaskRepository
 
-__all__ = ["ChainIssue", "ChainResult", "assemble", "dependency_chain", "resolve"]
+__all__ = [
+    "ChainIssue",
+    "ChainResult",
+    "assemble",
+    "dependency_chain",
+    "resolve",
+    "resolve_by_id",
+]
 
 
 @dataclass(frozen=True)
@@ -36,9 +43,10 @@ def assemble(start: Task, known: Mapping[str, Task], max_depth: int) -> ChainRes
     - complete: the walk reached a task with no parent (a root start gives []).
     - cycle_detected: the next parent was already on the path (including the
       start itself); the chain stops before repeating.
+    - missing_ancestor: the next parent is not in `known` (checked first: a
+      chain that is both long and broken is reported as broken).
     - max_depth_exceeded: more than `max_depth` ancestors exist; the first
       `max_depth` are returned.
-    - missing_ancestor: the next parent is not in `known`.
     """
     chain: list[Task] = []
     on_path = {start.id}
@@ -46,11 +54,11 @@ def assemble(start: Task, known: Mapping[str, Task], max_depth: int) -> ChainRes
     while next_id is not None:
         if next_id in on_path:
             return ChainResult(chain, ChainIssue.CYCLE_DETECTED)
-        if len(chain) >= max_depth:
-            return ChainResult(chain, ChainIssue.MAX_DEPTH_EXCEEDED)
         node = known.get(next_id)
         if node is None:
             return ChainResult(chain, ChainIssue.MISSING_ANCESTOR)
+        if len(chain) >= max_depth:
+            return ChainResult(chain, ChainIssue.MAX_DEPTH_EXCEEDED)
         chain.append(node)
         on_path.add(node.id)
         next_id = node.parent_task_id
@@ -58,14 +66,20 @@ def assemble(start: Task, known: Mapping[str, Task], max_depth: int) -> ChainRes
 
 
 async def resolve(
-    repo: TaskRepository, start: Task, *, max_depth: int, segment: int
+    repo: TaskRepository,
+    start: Task,
+    *,
+    max_depth: int,
+    segment: int,
+    known: dict[str, Task] | None = None,
 ) -> ChainResult:
     """Fetch only as many ancestors as needed, `segment` at a time.
 
     Each round asks the store for the first unknown ancestor plus up to
     `segment - 1` of its ancestors. Total round trips <= ceil((max_depth+1)/segment).
+    `known` may hold tasks already fetched (e.g. with the start task itself).
     """
-    known: dict[str, Task] = {}
+    known = dict(known or {})
     asked: set[str] = set()
     while True:
         result = assemble(start, known, max_depth)
@@ -83,6 +97,20 @@ async def resolve(
         known.update((t.id, t) for t in fetched)
 
 
+async def resolve_by_id(
+    repo: TaskRepository, task_id: str, *, max_depth: int, segment: int
+) -> ChainResult | None:
+    """Like `resolve`, but the first round trip fetches the task *and* its
+    first segment of ancestors together (one query instead of two for every
+    chain up to `segment - 1` deep). None if the task does not exist."""
+    first = await repo.fetch_ancestors(task_id, limit=min(segment, max_depth + 2))
+    known = {t.id: t for t in first}
+    start = known.get(task_id)
+    if start is None:
+        return None
+    return await resolve(repo, start, max_depth=max_depth, segment=segment, known=known)
+
+
 async def dependency_chain(
     task_id: str,
     repo: TaskRepository,
@@ -90,19 +118,20 @@ async def dependency_chain(
     *,
     max_depth: int,
     segment: int,
-) -> ChainResponse | None:
-    """Cache first; on a miss resolve from the store and cache the result if
-    it is complete. None means the task does not exist."""
-    cached = await cache.get(task_id)
-    if cached is not None:
-        return cached
-    task = await repo.get(task_id)
-    if task is None:
+) -> bytes | None:
+    """The chain as a ready-to-send JSON body, or None if the task does not
+    exist. Cache first (a hit is returned byte for byte); on a miss it is
+    resolved from the store, serialized once, and cached if complete."""
+    lookup = await cache.get(task_id)
+    if lookup.raw is not None:
+        return lookup.raw
+    result = await resolve_by_id(repo, task_id, max_depth=max_depth, segment=segment)
+    if result is None:
         return None
-    result = await resolve(repo, task, max_depth=max_depth, segment=segment)
     response = ChainResponse(
         task_id=task_id, chain=result.chain, complete=result.complete, issue=result.issue
     )
+    body = response.model_dump_json().encode()
     if response.complete:
-        await cache.set(response)
-    return response
+        cache.set(response, body, lookup.token)
+    return body

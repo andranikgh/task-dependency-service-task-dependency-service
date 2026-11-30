@@ -54,7 +54,7 @@ async def test_bench_smoke_chain_latency(service_env: None, mongo_db: Any) -> No
     p95 = latencies[94]
     assert capped["issue"] == "max_depth_exceeded"
     assert len(capped["chain"]) == CAP
-    # Generous budgets (shared CI runners); measured locally: ~15 ms and ~110 ms.
+    # Budgets sit well above typical latency so slow shared CI runners pass.
     assert p95 < 0.25, f"p95 {p95 * 1000:.1f} ms for 200-deep chains"
     assert cap_latency < 1.5, f"{cap_latency * 1000:.1f} ms at the depth cap"
 

@@ -11,14 +11,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import enum
-import functools
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener
+from aiokafka.errors import (
+    CommitFailedError,
+    IllegalStateError,
+    MessageSizeTooLargeError,
+    TopicAuthorizationFailedError,
+)
 from aiokafka.structs import ConsumerRecord, TopicPartition
 
 from app.config import Settings
+from app.errors import IndexBuildBlocked, UndeliverableDeadLetter
 from app.events import Poison, Record, plan_batch
 from app.ports import DeadLetterSink, TaskRepository
 from app.retry import backoff_delay, retry
@@ -26,6 +34,9 @@ from app.retry import backoff_delay, retry
 log = logging.getLogger(__name__)
 
 OnWritten = Callable[[Sequence[str]], Awaitable[None]]
+
+# How much of an undeliverable poison message is copied into the error log.
+_LOGGED_VALUE_BYTES = 4096
 
 
 class BatchProcessor:
@@ -51,17 +62,8 @@ class BatchProcessor:
 
     async def process(self, records: Sequence[Record]) -> None:
         batch = plan_batch(records)
-        for p in batch.poison:
-            ctx = _ctx(p.record)
-            log.warning("poison message -> DLQ", extra={**ctx, "error": p.error})
-            await retry(
-                functools.partial(self._dlq.send, p),
-                attempts=self._attempts,
-                base_s=self._base_s,
-                max_s=self._max_s,
-                what="dead-letter send",
-                context=ctx,
-            )
+        # Valid events first: a dead-letter problem must not hold back good data
+        # (the batch is still not committed until the poison is handled too).
         if batch.events:
             await retry(
                 lambda: self._repo.upsert_many(batch.events),
@@ -77,6 +79,8 @@ class BatchProcessor:
                     await self._on_written(ids)
                 except Exception:  # best effort (cache invalidation); never blocks ingest
                     log.warning("post-write hook failed", exc_info=True)
+        if batch.poison:
+            await asyncio.gather(*(self._dead_letter(p) for p in batch.poison))
         log.info(
             "batch ingested",
             extra={
@@ -85,6 +89,35 @@ class BatchProcessor:
                 "dlq": len(batch.poison),
             },
         )
+
+    async def _dead_letter(self, p: Poison) -> None:
+        ctx = _ctx(p.record)
+        log.warning("poison message -> DLQ", extra={**ctx, "error": p.error})
+        try:
+            await retry(
+                lambda: self._dlq.send(p),
+                attempts=self._attempts,
+                base_s=self._base_s,
+                max_s=self._max_s,
+                what="dead-letter send",
+                context=ctx,
+                give_up_on=(UndeliverableDeadLetter,),
+            )
+        except UndeliverableDeadLetter as exc:
+            # Retrying cannot help, and stalling the partition forever would
+            # block every later event. The record is preserved in the error log
+            # (with its coordinates) instead -- loudly, never silently.
+            value = p.record.value or b""
+            log.error(
+                "poison message could not be dead-lettered; logged here instead",
+                extra={
+                    **ctx,
+                    "error": p.error,
+                    "dlq_error": str(exc),
+                    "value_bytes": len(value),
+                    "value_head": value[:_LOGGED_VALUE_BYTES].decode(errors="replace"),
+                },
+            )
 
 
 def _ctx(r: Record) -> dict[str, object]:
@@ -98,24 +131,30 @@ class KafkaDeadLetterSink:
 
     async def send(self, poison: Poison) -> None:
         r = poison.record
-        await self._producer.send_and_wait(
-            self._topic,
-            value=r.value,
-            key=r.key,
-            headers=[
-                ("x-error", poison.error.encode()),
-                ("x-source-topic", r.topic.encode()),
-                ("x-source-partition", str(r.partition).encode()),
-                ("x-source-offset", str(r.offset).encode()),
-            ],
-        )
+        try:
+            await self._producer.send_and_wait(
+                self._topic,
+                value=r.value,
+                key=r.key,
+                headers=[
+                    ("x-error", poison.error.encode()),
+                    ("x-source-topic", r.topic.encode()),
+                    ("x-source-partition", str(r.partition).encode()),
+                    ("x-source-offset", str(r.offset).encode()),
+                ],
+            )
+        except (MessageSizeTooLargeError, TopicAuthorizationFailedError) as exc:
+            raise UndeliverableDeadLetter(type(exc).__name__) from exc
 
 
 class ConsumerState(enum.StrEnum):
     DISABLED = "disabled"
-    CONNECTING = "connecting"
+    WAITING_FOR_INDEX = "waiting_for_index"  # Mongo down, or the index build is blocked
+    CONNECTING = "connecting"  # (re)connecting to Kafka
     RUNNING = "running"
+    STALLED = "stalled"  # a batch keeps failing; nothing is committed until it succeeds
     STOPPED = "stopped"
+    FAILED = "failed"  # the ingestion task died; see logs
 
 
 class _WaitForInFlightBatch(ConsumerRebalanceListener):  # type: ignore[misc]
@@ -143,50 +182,72 @@ class TaskEventConsumer:
     def __init__(self, settings: Settings, make_processor: ProcessorFactory) -> None:
         self._s = settings
         self._make_processor = make_processor
-        self._stopping = asyncio.Event()
+        self.stopping = asyncio.Event()
         self._batch_lock = asyncio.Lock()
         self.state = ConsumerState.CONNECTING
+        self.last_error: str | None = None
+        self._last_commit: float | None = None
 
     def stop(self) -> None:
-        self._stopping.set()
+        self.stopping.set()
+
+    def status(self) -> dict[str, Any]:
+        """What /readyz reports: enough to tell a stuck consumer at a glance."""
+        return {
+            "state": self.state.value,
+            "last_error": self.last_error,
+            "seconds_since_last_commit": (
+                None
+                if self._last_commit is None
+                else round(time.monotonic() - self._last_commit, 1)
+            ),
+        }
 
     async def run(self) -> None:
         attempt = 0
-        while not self._stopping.is_set():
-            consumer, producer = self._build_clients()
-            try:
-                self.state = ConsumerState.CONNECTING
-                await producer.start()
-                await consumer.start()
-                consumer.subscribe(
-                    [self._s.kafka_topic], listener=_WaitForInFlightBatch(self._batch_lock)
-                )
-                attempt = 0
-                self.state = ConsumerState.RUNNING
-                log.info(
-                    "consumer running",
-                    extra={"topic": self._s.kafka_topic, "group": self._s.kafka_group_id},
-                )
-                processor = self._make_processor(
-                    KafkaDeadLetterSink(producer, self._s.kafka_dlq_topic)
-                )
-                await self._poll_loop(consumer, processor)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                attempt += 1
-                delay = backoff_delay(min(attempt, 6), 0.5, 10.0)
-                log.warning(
-                    "kafka unavailable, reconnecting",
-                    exc_info=True,
-                    extra={"retry_in_s": round(delay, 2)},
-                )
-                await self._sleep_unless_stopping(delay)
-            finally:
-                await _quietly(consumer.stop())
-                await _quietly(producer.stop())
-        self.state = ConsumerState.STOPPED
-        log.info("consumer stopped")
+        try:
+            while not self.stopping.is_set():
+                consumer: AIOKafkaConsumer | None = None
+                producer: AIOKafkaProducer | None = None
+                try:
+                    self.state = ConsumerState.CONNECTING
+                    consumer, producer = self._build_clients()
+                    await producer.start()
+                    await consumer.start()
+                    consumer.subscribe(
+                        [self._s.kafka_topic], listener=_WaitForInFlightBatch(self._batch_lock)
+                    )
+                    attempt = 0
+                    self.state = ConsumerState.RUNNING
+                    self.last_error = None
+                    log.info(
+                        "consumer running",
+                        extra={"topic": self._s.kafka_topic, "group": self._s.kafka_group_id},
+                    )
+                    processor = self._make_processor(
+                        KafkaDeadLetterSink(producer, self._s.kafka_dlq_topic)
+                    )
+                    await self._poll_loop(consumer, processor)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    attempt += 1
+                    delay = backoff_delay(min(attempt, 6), 0.5, 10.0)
+                    self.last_error = repr(exc)
+                    log.warning(
+                        "kafka unavailable, reconnecting",
+                        exc_info=True,
+                        extra={"retry_in_s": round(delay, 2)},
+                    )
+                    await self.sleep_unless_stopping(delay)
+                finally:
+                    if consumer is not None:
+                        await _quietly(consumer.stop())
+                    if producer is not None:
+                        await _quietly(producer.stop())
+        finally:
+            self.state = ConsumerState.STOPPED
+            log.info("consumer stopped")
 
     def _build_clients(self) -> tuple[AIOKafkaConsumer, AIOKafkaProducer]:
         common = {
@@ -204,38 +265,64 @@ class TaskEventConsumer:
         return consumer, producer
 
     async def _poll_loop(self, consumer: AIOKafkaConsumer, processor: BatchProcessor) -> None:
-        while not self._stopping.is_set():
+        while not self.stopping.is_set():
             polled: dict[TopicPartition, list[ConsumerRecord]] = await consumer.getmany(
                 timeout_ms=self._s.ingest_poll_timeout_ms,
                 max_records=self._s.ingest_batch_max_records,
             )
             if not polled:
                 continue
-            async with self._batch_lock:
-                records = [_to_record(r) for recs in polled.values() for r in recs]
-                try:
-                    await processor.process(records)
-                except Exception:
-                    # Retries exhausted: do not commit; rewind so the same batch is
-                    # polled again. The consumer stalls rather than losing data.
-                    for tp, recs in polled.items():
-                        consumer.seek(tp, recs[0].offset)
-                    log.error(
-                        "batch failed after retries; rewinding, not committing",
-                        exc_info=True,
-                        extra={
-                            "positions": {str(tp): recs[0].offset for tp, recs in polled.items()}
-                        },
-                    )
-                    await self._sleep_unless_stopping(self._s.ingest_retry_max_s)
-                    continue
-                offsets = {tp: recs[-1].offset + 1 for tp, recs in polled.items()}
-                await consumer.commit(offsets)
-                log.debug("committed", extra={"offsets": {str(tp): o for tp, o in offsets.items()}})
+            if await self._handle(consumer, processor, polled):
+                continue
+            # The batch failed after all retries and was rewound. Back off
+            # *outside* the batch lock, so a rebalance is not blocked meanwhile.
+            await self.sleep_unless_stopping(self._s.ingest_retry_max_s)
 
-    async def _sleep_unless_stopping(self, seconds: float) -> None:
+    async def _handle(
+        self,
+        consumer: AIOKafkaConsumer,
+        processor: BatchProcessor,
+        polled: dict[TopicPartition, list[ConsumerRecord]],
+    ) -> bool:
+        """Process and commit one batch. False if it failed and was rewound."""
+        async with self._batch_lock:
+            records = [_to_record(r) for recs in polled.values() for r in recs]
+            try:
+                await processor.process(records)
+            except Exception as exc:
+                # Do not commit; rewind so the same batch is polled again. The
+                # consumer stalls rather than losing data.
+                for tp, recs in polled.items():
+                    consumer.seek(tp, recs[0].offset)
+                self.state = ConsumerState.STALLED
+                self.last_error = repr(exc)
+                log.error(
+                    "batch failed after retries; rewinding, not committing",
+                    exc_info=True,
+                    extra={"positions": {str(tp): recs[0].offset for tp, recs in polled.items()}},
+                )
+                return False
+            offsets = {tp: recs[-1].offset + 1 for tp, recs in polled.items()}
+            try:
+                await consumer.commit(offsets)
+            except (CommitFailedError, IllegalStateError) as exc:
+                # Lost the partitions in a rebalance. The writes are done and
+                # idempotent; the new owner will redeliver from the last commit.
+                # Not a Kafka outage: keep the clients.
+                log.info(
+                    "commit lost to a rebalance; batch will be redelivered",
+                    extra={"error": repr(exc), "records": len(records)},
+                )
+                return True
+            self.state = ConsumerState.RUNNING
+            self.last_error = None
+            self._last_commit = time.monotonic()
+            log.debug("committed", extra={"offsets": {str(tp): o for tp, o in offsets.items()}})
+            return True
+
+    async def sleep_unless_stopping(self, seconds: float) -> None:
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(self._stopping.wait(), timeout=seconds)
+            await asyncio.wait_for(self.stopping.wait(), timeout=seconds)
 
 
 def _to_record(r: ConsumerRecord) -> Record:
@@ -265,32 +352,85 @@ def build_consumer(
     return TaskEventConsumer(settings, make_processor)
 
 
-async def ensure_indexes_with_retry(repo: TaskRepository) -> None:
-    """Retry until the indexes exist. Mongo being down only delays this; it
-    never crashes the process."""
+async def ensure_indexes_with_retry(
+    repo: TaskRepository,
+    *,
+    stopping: asyncio.Event | None = None,
+    on_error: Callable[[str], None] | None = None,
+    on_ready: Callable[[], None] | None = None,
+) -> bool:
+    """Retry until the indexes exist (True), or until `stopping` is set
+    (False). Mongo being down only delays this; it never crashes the process.
+    A blocked build (e.g. duplicate ids) is logged as an ERROR with its cause
+    and retried slowly, so it recovers once an operator fixes the data."""
     attempt = 0
-    while True:
+    while stopping is None or not stopping.is_set():
         try:
             await repo.ensure_indexes()
-            return
-        except Exception:
+            if on_ready is not None:
+                on_ready()
+            return True
+        except Exception as exc:
             attempt += 1
-            delay = backoff_delay(min(attempt, 6), 0.5, 10.0)
-            log.warning("cannot ensure indexes yet", extra={"retry_in_s": round(delay, 2)})
-            await asyncio.sleep(delay)
+            blocked = isinstance(exc, IndexBuildBlocked)
+            delay = 30.0 if blocked else backoff_delay(min(attempt, 6), 0.5, 10.0)
+            if on_error is not None:
+                on_error(repr(exc))
+            log.log(
+                logging.ERROR if blocked else logging.WARNING,
+                "unique index on tasks.id cannot be built"
+                if blocked
+                else "cannot ensure indexes yet",
+                exc_info=True,
+                extra={"retry_in_s": round(delay, 2)},
+            )
+            if stopping is None:
+                await asyncio.sleep(delay)
+            else:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stopping.wait(), timeout=delay)
+    return False
 
 
-async def run_ingestion(consumer: TaskEventConsumer, repo: TaskRepository) -> None:
+async def run_ingestion(
+    consumer: TaskEventConsumer,
+    repo: TaskRepository,
+    on_index_ready: Callable[[], None] | None = None,
+) -> None:
     """Consume only once the unique index exists, so concurrent upserts can
     never duplicate a task."""
-    await ensure_indexes_with_retry(repo)
-    await consumer.run()
+    consumer.state = ConsumerState.WAITING_FOR_INDEX
+
+    def note(error: str) -> None:
+        consumer.last_error = error
+
+    if await ensure_indexes_with_retry(
+        repo, stopping=consumer.stopping, on_error=note, on_ready=on_index_ready
+    ):
+        consumer.last_error = None
+        await consumer.run()
+    else:
+        consumer.state = ConsumerState.STOPPED
+
+
+def watch_ingestion(consumer: TaskEventConsumer, task: asyncio.Task[Any]) -> None:
+    """Never let the ingestion task die silently: log it and report FAILED."""
+
+    def done(t: asyncio.Task[Any]) -> None:
+        if t.cancelled() or t.exception() is None:
+            return
+        consumer.state = ConsumerState.FAILED
+        consumer.last_error = repr(t.exception())
+        log.error("ingestion task crashed", exc_info=t.exception())
+
+    task.add_done_callback(done)
 
 
 async def stop_ingestion(
-    consumer: TaskEventConsumer, task: asyncio.Task[None], timeout_s: float = 15.0
+    consumer: TaskEventConsumer, task: asyncio.Task[Any], timeout_s: float = 15.0
 ) -> None:
-    """Graceful: let the in-flight batch finish and commit, then leave the group."""
+    """Graceful: let the in-flight batch finish and commit, then leave the
+    group. Never raises, so the caller's own cleanup always runs."""
     consumer.stop()
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
@@ -299,3 +439,7 @@ async def stop_ingestion(
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.debug("ingestion task had failed (already logged)", exc_info=True)

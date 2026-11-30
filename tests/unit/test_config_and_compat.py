@@ -51,3 +51,47 @@ def test_public_entrypoints_importable() -> None:
 
     assert app.title == "Task Dependency Service"
     assert Task(id="x", title="t").parent_task_id is None
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("INGEST_WRITE_ATTEMPTS", "0"),
+        ("INGEST_BATCH_MAX_RECORDS", "0"),
+        ("LOG_LEVEL", "verbose"),
+        ("REDIS_SOCKET_TIMEOUT_S", "0"),
+        ("MONGO_SERVER_SELECTION_TIMEOUT_MS", "-1"),
+        ("INGEST_POLL_TIMEOUT_MS", "-5"),
+        ("CHAIN_MAX_DEPTH", "0"),
+    ],
+)
+def test_invalid_settings_fail_fast_with_the_field_name(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    from pydantic import ValidationError
+
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings(_env_file=None)
+
+
+def test_log_level_is_case_insensitive(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOG_LEVEL", "debug")
+
+    assert Settings(_env_file=None).log_level == "DEBUG"
+
+
+def test_text_logs_keep_context_fields() -> None:
+    import logging
+
+    from app.log import TextFormatter
+
+    record = logging.makeLogRecord(
+        {"msg": "poison message -> DLQ", "levelname": "WARNING", "partition": 2, "offset": 41}
+    )
+
+    line = TextFormatter().format(record)
+
+    assert "partition=2" in line
+    assert "offset=41" in line

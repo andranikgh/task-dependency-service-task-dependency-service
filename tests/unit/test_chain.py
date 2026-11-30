@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.chain import ChainIssue, ChainResult, assemble, resolve
+from app.chain import ChainIssue, ChainResult, assemble, resolve, resolve_by_id
 from app.models import Task
 from tests.fakes import InMemoryRepo
 
@@ -191,3 +191,76 @@ async def test_resolve_terminates_even_if_the_store_breaks_its_contract() -> Non
     r = await resolve(Liar(), Task(id="c", title="C", parent_task_id="p"), max_depth=10, segment=5)
 
     assert r.issue is ChainIssue.MISSING_ANCESTOR
+
+
+def test_missing_ancestor_at_the_cap_is_reported_as_missing_not_too_deep() -> None:
+    repo = InMemoryRepo()
+    repo.add("a", "ghost")
+    repo.add("b", "a")
+    leaf = repo.add("c", "b")
+
+    r = assemble(leaf, repo.tasks, max_depth=2)
+
+    assert ids(r) == ["b", "a"]
+    assert r.issue is ChainIssue.MISSING_ANCESTOR
+
+
+async def test_resolve_by_id_fetches_task_and_ancestors_in_one_round_trip() -> None:
+    repo = InMemoryRepo()
+    linear(repo, 40)
+
+    r = await resolve_by_id(repo, "t40", max_depth=1000, segment=500)
+
+    assert r is not None
+    assert len(r.chain) == 40
+    assert repo.fetch_calls == 1
+
+
+async def test_resolve_by_id_unknown_task_is_none() -> None:
+    assert await resolve_by_id(InMemoryRepo(), "nope", max_depth=10, segment=5) is None
+
+
+@pytest.mark.parametrize("segment", [2, 3, 7, 500])
+@pytest.mark.parametrize(("n", "cap"), [(0, 5), (5, 5), (6, 5), (30, 1000)])
+async def test_resolve_by_id_equals_resolve(segment: int, n: int, cap: int) -> None:
+    repo = InMemoryRepo()
+    leaf = linear(repo, n)
+
+    by_id = await resolve_by_id(repo, leaf.id, max_depth=cap, segment=segment)
+
+    assert by_id == assemble(leaf, repo.tasks, max_depth=cap)
+
+
+class RecordingRepo(InMemoryRepo):
+    """Records the `limit` of every fetch: the fetch budget is a cost
+    property (over-fetching wastes work, under-fetching costs round trips)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.limits: list[int] = []
+
+    async def fetch_ancestors(self, first_id: str, *, limit: int) -> list[Task]:
+        self.limits.append(limit)
+        return await super().fetch_ancestors(first_id, limit=limit)
+
+
+async def test_fetch_budget_is_exactly_cap_plus_one_beyond_the_known_chain() -> None:
+    repo = RecordingRepo()
+    leaf = linear(repo, 100)
+
+    r = await resolve(repo, leaf, max_depth=30, segment=500)
+
+    assert len(r.chain) == 30
+    assert repo.limits == [31]  # 30 ancestors + 1 to detect "exceeded"
+
+
+async def test_resolve_by_id_first_fetch_covers_task_plus_cap_plus_one() -> None:
+    repo = RecordingRepo()
+    linear(repo, 100)
+
+    r = await resolve_by_id(repo, "t100", max_depth=30, segment=500)
+
+    assert r is not None
+    assert r.issue is ChainIssue.MAX_DEPTH_EXCEEDED
+    assert repo.limits == [32]  # the task itself + 30 ancestors + 1
+    assert repo.fetch_calls == 1

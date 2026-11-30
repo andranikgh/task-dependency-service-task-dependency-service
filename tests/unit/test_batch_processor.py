@@ -52,8 +52,11 @@ async def test_write_failure_after_all_retries_raises_so_batch_is_not_committed(
 
 async def test_dead_letter_failure_is_retried_then_raises() -> None:
     repo = InMemoryRepo()
+    recovers = ListDLQ(failures=2)
 
-    await processor(repo, ListDLQ(failures=2)).process(records(b"bad"))
+    await processor(repo, recovers).process(records(b"bad"))
+    assert [p.record.value for p in recovers.sent] == [b"bad"]
+
     with pytest.raises(ConnectionError):
         await processor(repo, ListDLQ(failures=10)).process(records(b"bad"))
 

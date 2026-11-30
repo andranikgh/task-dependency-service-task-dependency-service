@@ -78,3 +78,26 @@ def test_plan_batch_separates_poison_and_keeps_offsets() -> None:
 
     assert [e.id for e in batch.events] == ["a"]
     assert [p.record.offset for p in batch.poison] == [6]
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+def test_blank_parent_is_normalized_to_root(blank: str) -> None:
+    e = parse(rec({"id": "a", "title": "A", "parent_task_id": blank}))
+
+    assert isinstance(e, TaskEvent)
+    assert e.parent_task_id is None
+
+
+def test_unicode_and_long_values_are_accepted_verbatim() -> None:
+    title = "Überprüfung ✅ " * 1000
+    e = parse(rec({"id": "проект-42", "title": title}))
+
+    assert isinstance(e, TaskEvent)
+    assert (e.id, e.title) == ("проект-42", title)
+
+
+def test_poison_error_names_the_root_when_the_payload_is_not_an_object() -> None:
+    result = parse(rec(b"[]", raw=True))
+
+    assert isinstance(result, Poison)
+    assert result.error.startswith("<root>")

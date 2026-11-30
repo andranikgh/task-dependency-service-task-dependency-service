@@ -23,12 +23,16 @@ async def retry(
     max_s: float,
     what: str,
     context: dict[str, Any] | None = None,
+    give_up_on: tuple[type[BaseException], ...] = (),
 ) -> T:
     """Run `fn`, retrying any exception up to `attempts` times in total.
-    The last error is re-raised; nothing is ever silently swallowed."""
+    Exceptions in `give_up_on` are permanent and re-raised at once. The last
+    error is always re-raised; nothing is ever silently swallowed."""
     for attempt in range(1, attempts + 1):
         try:
             return await fn()
+        except give_up_on:
+            raise
         except Exception as exc:
             if attempt == attempts:
                 raise
@@ -44,4 +48,4 @@ async def retry(
                 },
             )
             await asyncio.sleep(delay)
-    raise AssertionError("unreachable")
+    raise ValueError(f"attempts must be >= 1, got {attempts}")

@@ -7,11 +7,14 @@ async) touches a single module.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Protocol
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol
 
 from app.events import Poison, TaskEvent
 from app.models import ChainResponse, Task
+
+if TYPE_CHECKING:
+    from app.cache import CacheLookup
 
 
 class TaskRepository(Protocol):
@@ -38,8 +41,19 @@ class DeadLetterSink(Protocol):
 class ChainCache(Protocol):
     """Never raises: any failure is a cache miss."""
 
-    async def get(self, task_id: str) -> ChainResponse | None: ...
+    @property
+    def state(self) -> str: ...
 
-    async def set(self, response: ChainResponse) -> None: ...
+    @property
+    def stats(self) -> Mapping[str, int]: ...
+
+    async def get(self, task_id: str) -> CacheLookup: ...
+
+    def set(self, response: ChainResponse, body: bytes, token: str | None) -> None:
+        """Fire and forget; conditional on `token` (see CacheLookup)."""
 
     async def invalidate(self, task_ids: Sequence[str]) -> None: ...
+
+    async def ping(self) -> bool: ...
+
+    async def close(self) -> None: ...

@@ -3,21 +3,45 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
+from pydantic import ValidationError
 from pymongo import ASCENDING, UpdateOne
-from pymongo.errors import ConnectionFailure, ExecutionTimeout
+from pymongo.errors import ConnectionFailure, ExecutionTimeout, OperationFailure
 
 from app.config import Settings
-from app.errors import StoreUnavailable
+from app.errors import IndexBuildBlocked, StoreUnavailable
 from app.events import TaskEvent
 from app.models import Task
 
+log = logging.getLogger(__name__)
+
 _INDEX_BUILD_TIMEOUT_S = 120.0
+# The aggregation result exceeded the 16 MB document limit or the
+# $graphLookup memory limit (large titles in one segment).
+_RESULT_TOO_LARGE = {10334, 17419, 40099}
+# Index-build failures that waiting cannot fix: duplicate keys in existing
+# data, conflicting index options/specs, missing privileges.
+_PERMANENT_INDEX_ERRORS = {11000, 85, 86, 13}
 _TASK_FIELDS = {"_id": 0, "id": 1, "title": 1, "parent_task_id": 1}
+
+
+def _valid_task(doc: dict[str, Any]) -> Task | None:
+    """Documents written by another writer may not match the schema. One bad
+    ancestor must not fail every descendant's chain: it is skipped (so the
+    chain reports missing_ancestor at that point) and logged loudly."""
+    try:
+        return Task.model_validate(doc)
+    except ValidationError as exc:
+        log.error(
+            "invalid task document skipped",
+            extra={"task_id": doc.get("id"), "error": str(exc)[:500]},
+        )
+        return None
 
 
 @asynccontextmanager
@@ -26,8 +50,8 @@ async def _unavailable_on_outage(timeout_s: float) -> AsyncIterator[None]:
     network or server-side timeouts, and our own hard deadline.
 
     The deadline is enforced here as well as by the driver's timeoutMS,
-    because concurrent operations against an unreachable server were
-    measured to take up to ~1.75x timeoutMS inside the driver."""
+    because concurrent operations against an unreachable server can
+    overrun timeoutMS inside the driver."""
     try:
         async with asyncio.timeout(timeout_s):
             yield
@@ -115,14 +139,29 @@ class MongoTaskRepository:
 
         `$graphLookup` visits each node once, so it terminates on cycles; it
         returns ancestors in no guaranteed order (the caller orders them).
-        `limit` is bounded by the configured segment size, which keeps the
-        result far below the 16 MB document limit.
+
+        The whole segment comes back as one document, so very large titles
+        can exceed MongoDB's 16 MB document (or graph memory) limit. The
+        segment is then halved and retried, down to a single task, instead of
+        failing the request.
         """
-        if limit < 1:
-            return []
+        while limit > 1:
+            try:
+                return await self._fetch_segment(first_id, limit)
+            except OperationFailure as exc:
+                if exc.code not in _RESULT_TOO_LARGE:
+                    raise
+                log.warning(
+                    "ancestor segment too large; halving",
+                    extra={"task_id": first_id, "limit": limit, "code": exc.code},
+                )
+                limit //= 2
         if limit == 1:
             t = await self.get(first_id)
             return [t] if t else []
+        return []
+
+    async def _fetch_segment(self, first_id: str, limit: int) -> list[Task]:
         pipeline: list[dict[str, Any]] = [
             {"$match": {"id": first_id}},
             {
@@ -153,7 +192,7 @@ class MongoTaskRepository:
             return []
         head = docs[0]
         ancestors = head.pop("ancestors", [])
-        return [Task.model_validate(d) for d in (head, *ancestors)]
+        return [t for t in map(_valid_task, (head, *ancestors)) if t is not None]
 
     async def ensure_indexes(self) -> None:
         # Building the index on a large existing collection takes far longer
@@ -164,6 +203,10 @@ class MongoTaskRepository:
         try:
             async with _unavailable_on_outage(_INDEX_BUILD_TIMEOUT_S):
                 await col.create_index([("id", ASCENDING)], unique=True, name="uniq_id")
+        except OperationFailure as exc:
+            if exc.code in _PERMANENT_INDEX_ERRORS:
+                raise IndexBuildBlocked(f"{exc.code}: {exc.details or exc}") from exc
+            raise
         finally:
             if client is not None:
                 client.close()

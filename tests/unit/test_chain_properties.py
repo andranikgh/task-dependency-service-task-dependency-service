@@ -23,10 +23,10 @@ def oracle(tasks: dict[str, Task], start: str, cap: int) -> tuple[list[str], str
     while cur is not None:
         if cur in seen:
             return path, "cycle_detected"
-        if len(path) == cap:
-            return path, "max_depth_exceeded"
         if cur not in tasks:
             return path, "missing_ancestor"
+        if len(path) == cap:
+            return path, "max_depth_exceeded"
         path.append(cur)
         seen.add(cur)
         cur = tasks[cur].parent_task_id

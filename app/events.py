@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -12,8 +12,8 @@ class TaskEvent(BaseModel):
     """One message on `tasks.events`.
 
     - `id` must be a non-blank string; non-string ids are rejected (strict).
-    - `parent_task_id` of "" is treated as "no dependency" (a root): upstream
-      tools commonly send empty strings for unset fields.
+    - A blank `parent_task_id` ("" or whitespace) means "no dependency" (a
+      root): upstream tools commonly send empty strings for unset fields.
     - Unknown fields are ignored, so upstream can add fields without breaking us.
     """
 
@@ -32,8 +32,8 @@ class TaskEvent(BaseModel):
 
     @field_validator("parent_task_id", mode="before")
     @classmethod
-    def _empty_parent_is_root(cls, v: object) -> object:
-        return None if v == "" else v
+    def _blank_parent_is_root(cls, v: object) -> object:
+        return None if isinstance(v, str) and not v.strip() else v
 
 
 @dataclass(frozen=True)
@@ -89,7 +89,3 @@ def plan_batch(records: Iterable[Record]) -> Batch:
             latest[parsed.id] = parsed
     batch.events = list(latest.values())
     return batch
-
-
-def event_ids(events: Sequence[TaskEvent]) -> list[str]:
-    return [e.id for e in events]
