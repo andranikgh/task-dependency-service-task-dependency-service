@@ -149,8 +149,11 @@ The full list, with bounds, is in [`app/config.py`](app/config.py).
   set `INGEST_ENABLED=false` on the API:
   `API_INGEST_ENABLED=false docker compose --profile app --profile workers up -d --scale worker=3`
 - **The API is stateless:** run as many replicas as needed behind a load balancer.
-- **Shutdown:** on SIGTERM the in-flight batch finishes and commits within
-  `INGEST_SHUTDOWN_TIMEOUT_S` (8 s), which is shorter than the compose stop grace period (15 s).
+- **Shutdown:** on SIGTERM the API drains in-flight requests (at most 5 s,
+  `--timeout-graceful-shutdown`), then the in-flight batch finishes and commits
+  within `INGEST_SHUTDOWN_TIMEOUT_S` (8 s): 13 s, inside the compose stop grace period (15 s).
+- **Logs:** one JSON object per line (`LOG_JSON=true`), uvicorn's startup and
+  access lines included (access lines carry `method`, `path`, `status`, `client`).
 
 ## Development
 
