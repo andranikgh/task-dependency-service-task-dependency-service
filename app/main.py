@@ -90,6 +90,8 @@ async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
 
 
 def create_app() -> FastAPI:
+    settings = Settings()
+    configure_logging(settings.log_level, settings.log_json)
     app = FastAPI(title="Task Dependency Service", lifespan=lifespan)
     app.add_exception_handler(StoreUnavailable, store_unavailable)
     app.add_exception_handler(Exception, unexpected_error)

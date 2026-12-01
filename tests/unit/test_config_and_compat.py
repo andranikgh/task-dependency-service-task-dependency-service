@@ -95,3 +95,74 @@ def test_text_logs_keep_context_fields() -> None:
 
     assert "partition=2" in line
     assert "offset=41" in line
+
+
+def test_uvicorn_logs_go_through_the_service_formatter() -> None:
+    """uvicorn installs its own plain-text handlers before the app starts;
+    with LOG_JSON its startup, error and access lines must be JSON too."""
+    import logging
+
+    from app.log import JsonFormatter, configure_logging
+
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    uv = [logging.getLogger(n) for n in ("uvicorn", "uvicorn.error", "uvicorn.access")]
+    saved_uv = [(lg.handlers[:], lg.propagate) for lg in uv]
+    for lg in uv:
+        lg.addHandler(logging.StreamHandler())
+        lg.propagate = False
+    try:
+        configure_logging("INFO", json_output=True)
+
+        assert all(lg.handlers == [] and lg.propagate for lg in uv)
+        assert isinstance(root.handlers[0].formatter, JsonFormatter)
+    finally:
+        root.handlers[:], level = saved
+        root.setLevel(level)
+        for lg, (handlers, propagate) in zip(uv, saved_uv, strict=True):
+            lg.handlers[:] = handlers
+            lg.propagate = propagate
+
+
+def test_access_log_lines_are_structured() -> None:
+    import json
+    import logging
+
+    from app.log import JsonFormatter
+
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", "GET", "/tasks/a/dependency-chain", "1.1", 200),
+        None,
+    )
+
+    out = json.loads(JsonFormatter().format(record))
+
+    assert out["msg"] == '127.0.0.1:5000 - "GET /tasks/a/dependency-chain HTTP/1.1" 200'
+    assert out["method"] == "GET"
+    assert out["path"] == "/tasks/a/dependency-chain"
+    assert out["status"] == 200
+    assert out["client"] == "127.0.0.1:5000"
+
+
+def test_uvicorn_terminal_colour_copies_are_not_logged() -> None:
+    import json
+    import logging
+
+    from app.log import JsonFormatter, TextFormatter
+
+    record = logging.makeLogRecord(
+        {
+            "name": "uvicorn.error",
+            "msg": "Finished server process [%d]",
+            "args": (1,),
+            "color_message": "Finished server process [\x1b[36m%d\x1b[0m]",
+        }
+    )
+
+    assert "color_message" not in json.loads(JsonFormatter().format(record))
+    assert "\x1b[" not in TextFormatter().format(record)
