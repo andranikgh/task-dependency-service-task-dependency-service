@@ -40,7 +40,7 @@ async def repo(mongo_url: str, mongo_db: Any) -> AsyncIterator[MongoTaskReposito
     r = MongoTaskRepository(mongo.tasks_collection(client, s))
     await r.ensure_indexes()
     yield r
-    client.close()
+    await client.close()
 
 
 async def count(mongo_db: Any, **flt: Any) -> int:

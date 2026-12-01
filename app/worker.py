@@ -44,7 +44,7 @@ async def main() -> None:
         await stop_ingestion(consumer, task, settings.ingest_shutdown_timeout_s)
     finally:
         await cache.close()
-        client.close()
+        await client.close()
     log.info("worker exited", extra={"consumer": consumer.status()})
     if consumer.state is ConsumerState.FAILED:
         raise SystemExit(1)

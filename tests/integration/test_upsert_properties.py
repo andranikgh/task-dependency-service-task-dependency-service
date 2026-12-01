@@ -54,7 +54,7 @@ def test_real_store_converges_to_last_event_per_id(
             assert len(docs) == len({d["id"] for d in docs}), "duplicate documents"
             return {d["id"]: (d["title"], d["parent_task_id"]) for d in docs}
         finally:
-            client.close()
+            await client.close()
 
     stored = asyncio.run(run())
 
@@ -81,7 +81,7 @@ def test_real_store_keeps_the_highest_version_per_id(
             docs = await col.find({}, {"_id": 0}).to_list(None)
             return {d["id"]: (d["title"], d["version"]) for d in docs}
         finally:
-            client.close()
+            await client.close()
 
     best: dict[str, dict[str, Any]] = {}
     for e in stream:

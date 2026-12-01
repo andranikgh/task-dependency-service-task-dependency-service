@@ -1,8 +1,8 @@
 """Interfaces between the core logic and the infrastructure.
 
 The core code depends only on these protocols, so it is unit-testable with
-in-memory fakes, and swapping the MongoDB driver (e.g. Motor -> PyMongo
-async) touches a single module.
+in-memory fakes, and the MongoDB driver (PyMongo's async API) is confined
+to a single module, app/mongo.py.
 """
 
 from __future__ import annotations

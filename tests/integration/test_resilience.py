@@ -34,7 +34,7 @@ async def seed(url: str, *pairs: tuple[str, str | None]) -> None:
             [{"id": i, "title": i.upper(), "parent_task_id": p} for i, p in pairs]
         )
     finally:
-        client.close()
+        await client.close()
 
 
 CHAIN = [("root", None), ("mid", "root"), ("leaf", "mid"), ("other", "root")]

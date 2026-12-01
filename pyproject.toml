@@ -7,13 +7,12 @@ name = "task-dependency-service"
 version = "0.1.0"
 requires-python = ">=3.11"
 # Lower bounds = oldest versions that have every API the code uses
-# (pymongo AsyncMongoClient in tests, redis-py aclose(), aiokafka error
-# classes, FastAPI lifespan); upper bounds = next major. The exact versions
+# (pymongo AsyncMongoClient, redis-py aclose(), aiokafka error classes,
+# FastAPI lifespan); upper bounds = next major. The exact versions
 # CI and the Docker image are built and tested with are in constraints.txt.
 dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.30,<1",
-    "motor>=3.7,<4",
     "pymongo>=4.13,<5",
     "redis>=5.2,<9",
     "aiokafka>=0.12,<1",
@@ -51,7 +50,7 @@ plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
 # These packages ship without type information.
-module = ["motor.*", "aiokafka.*"]
+module = ["aiokafka.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -64,7 +63,21 @@ markers = [
     "bench: heavy benchmark, opt-in with -m bench",
 ]
 addopts = "-ra --strict-markers -m 'not integration and not bench'"
-filterwarnings = ["error::DeprecationWarning:app.*"]
+# Treat every warning as an error, so leaked clients, unawaited coroutines and
+# deprecations fail the test run.
+#
+# Exception: unclosed sockets that never connected (no raddr in the repr).
+# PyMongo 4.20 does not close a server monitor's connecting socket when the
+# monitor is cancelled. That happens when client.close() runs while MongoDB is
+# paused or stopped (failure-injection tests), and the garbage collector then
+# releases the socket. Connected sockets and unclosed clients still fail the
+# run. Socket warnings cannot be scoped to a module, so this also covers our
+# own code, which opens no raw sockets.
+# Remove this exception once PyMongo closes the socket on cancellation.
+filterwarnings = [
+    "error",
+    'ignore:unclosed <socket\.socket fd=\d+, family=\d+, type=\d+, proto=\d+, laddr=\([^)]*\)>$:ResourceWarning',
+]
 
 [tool.coverage.run]
 source = ["app"]

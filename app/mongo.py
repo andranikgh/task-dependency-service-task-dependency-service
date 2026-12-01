@@ -8,9 +8,9 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorCollection
 from pydantic import ValidationError
-from pymongo import ASCENDING, UpdateOne
+from pymongo import ASCENDING, AsyncMongoClient, UpdateOne
+from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import BulkWriteError, ConnectionFailure, ExecutionTimeout, OperationFailure
 
 from app.config import Settings
@@ -27,10 +27,11 @@ _RESULT_TOO_LARGE = {10334, 17419, 40099}
 # Index-build failures that waiting cannot fix: duplicate keys in existing
 # data, conflicting index options/specs, missing privileges.
 _PERMANENT_INDEX_ERRORS = {11000, 85, 86, 13}
+_DUPLICATE_KEY = 11000
 _TASK_FIELDS = {"_id": 0, "id": 1, "title": 1, "parent_task_id": 1}
 
-
-_DUPLICATE_KEY = 11000
+MongoClient = AsyncMongoClient[dict[str, Any]]
+TaskCollection = AsyncCollection[dict[str, Any]]
 
 
 def _upsert(e: TaskEvent, *, upsert: bool) -> UpdateOne:
@@ -71,14 +72,26 @@ async def _unavailable_on_outage(timeout_s: float) -> AsyncIterator[None]:
         raise StoreUnavailable(str(exc) or "operation timed out") from exc
 
 
-def create_client(
-    settings: Settings, *, operation_timeout: bool = True
-) -> AsyncIOMotorClient[dict[str, Any]]:
+async def close_fully(client: MongoClient) -> None:
+    """Close a client even if the caller is cancelled meanwhile (e.g. the
+    API cancelling a background index build at shutdown). close() ends
+    server sessions over the network before it releases sockets and monitor
+    tasks; interrupting it would leak them. It is bounded by the client's
+    own timeouts, so waiting for it cannot hang shutdown."""
+    closing = asyncio.ensure_future(client.close())
+    try:
+        await asyncio.shield(closing)
+    except asyncio.CancelledError:
+        await closing
+        raise
+
+
+def create_client(settings: Settings, *, operation_timeout: bool = True) -> MongoClient:
     """`operation_timeout=False` omits the per-operation cap (timeoutMS), which
     the driver also sends to the server as maxTimeMS: needed for index builds,
     which legitimately take longer than any request."""
     extra: dict[str, Any] = {"timeoutMS": settings.mongo_timeout_ms} if operation_timeout else {}
-    return AsyncIOMotorClient(
+    return AsyncMongoClient(
         settings.mongodb_url,
         **extra,
         serverSelectionTimeoutMS=settings.mongo_server_selection_timeout_ms,
@@ -87,9 +100,7 @@ def create_client(
     )
 
 
-def create_repository(
-    client: AsyncIOMotorClient[dict[str, Any]], settings: Settings
-) -> MongoTaskRepository:
+def create_repository(client: MongoClient, settings: Settings) -> MongoTaskRepository:
     return MongoTaskRepository(
         tasks_collection(client, settings),
         timeout_s=settings.mongo_timeout_ms / 1000,
@@ -97,9 +108,7 @@ def create_repository(
     )
 
 
-def tasks_collection(
-    client: AsyncIOMotorClient[dict[str, Any]], settings: Settings
-) -> AsyncIOMotorCollection[dict[str, Any]]:
+def tasks_collection(client: MongoClient, settings: Settings) -> TaskCollection:
     return client[settings.mongodb_db][settings.mongodb_collection]
 
 
@@ -109,10 +118,10 @@ class MongoTaskRepository:
 
     def __init__(
         self,
-        collection: AsyncIOMotorCollection[dict[str, Any]],
+        collection: TaskCollection,
         *,
         timeout_s: float = 2.0,
-        index_client: Callable[[], AsyncIOMotorClient[dict[str, Any]]] | None = None,
+        index_client: Callable[[], MongoClient] | None = None,
     ) -> None:
         self._col = collection
         self._timeout_s = timeout_s
@@ -211,7 +220,8 @@ class MongoTaskRepository:
             },
         ]
         async with _unavailable_on_outage(self._timeout_s):
-            docs = await self._col.aggregate(pipeline).to_list(None)
+            cursor = await self._col.aggregate(pipeline)
+            docs = await cursor.to_list(None)
         if not docs:
             return []
         head = docs[0]
@@ -233,7 +243,7 @@ class MongoTaskRepository:
             raise
         finally:
             if client is not None:
-                client.close()
+                await close_fully(client)
 
     async def ping(self) -> None:
         async with _unavailable_on_outage(self._timeout_s):

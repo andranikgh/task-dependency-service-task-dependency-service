@@ -70,7 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await background
         finally:
             await cache.close()
-            mongo_client.close()
+            await mongo_client.close()
 
 
 async def store_unavailable(request: Request, exc: Exception) -> JSONResponse:

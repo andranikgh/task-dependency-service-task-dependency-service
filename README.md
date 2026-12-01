@@ -8,7 +8,7 @@ has to be done before this task, in order, up to the root?"**
   (the task it depends on). A task without one is a root. The data forms a
   tree, but the service survives bad data (cycles) and partial data (a parent
   that has not arrived yet).
-- **Stack:** Python 3.11+ · FastAPI · aiokafka · MongoDB (Motor) · Redis.
+- **Stack:** Python 3.11+ · FastAPI · aiokafka · MongoDB (PyMongo async API) · Redis.
 
 ## Your Task
 

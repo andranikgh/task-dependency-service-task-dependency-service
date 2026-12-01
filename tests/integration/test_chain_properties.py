@@ -67,6 +67,6 @@ def test_endpoint_matches_oracle(
                     assert body["issue"] == issue, start
                     assert body["complete"] is (issue is None)
         finally:
-            client.close()
+            await client.close()
 
     asyncio.run(run())

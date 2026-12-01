@@ -138,7 +138,7 @@ async def seed(args: argparse.Namespace) -> None:
             }
         )
     )
-    client.close()
+    await client.close()
 
 
 def main() -> None:
