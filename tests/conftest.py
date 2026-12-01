@@ -8,6 +8,18 @@ import pytest
 from tests.containers import KafkaContainer, MongoContainer, RedisContainer
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _ignore_developer_env_file() -> Iterator[None]:
+    """A developer's .env (e.g. a copy of .env.example) must not change what
+    the in-process tests exercise: settings come from the test's own env only."""
+    from app.config import Settings
+
+    old = Settings.model_config.get("env_file")
+    Settings.model_config["env_file"] = None
+    yield
+    Settings.model_config["env_file"] = old
+
+
 @pytest.fixture(scope="session")
 def mongo_url() -> Iterator[str]:
     with MongoContainer() as c:
