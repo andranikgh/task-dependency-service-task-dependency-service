@@ -16,8 +16,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -31,7 +31,11 @@ jobs:
       - name: Types (mypy --strict)
         run: mypy
       - name: Unit and property tests
-        run: pytest -W error
+        run: pytest  # warnings are errors (pyproject.toml)
+      - name: Known vulnerabilities in the pinned dependencies
+        run: |
+          pip install pip-audit
+          pip-audit --strict -r constraints.txt
 
   integration:
     # Real MongoDB, Redis and Kafka via testcontainers (Docker is available
@@ -40,8 +44,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -54,7 +58,7 @@ jobs:
           docker pull redis:7-alpine
           docker pull apache/kafka:4.1.1
       - name: All tests with coverage
-        run: pytest -m "not bench" -W error --cov --cov-branch --cov-report=term-missing
+        run: pytest -m "not bench" --cov --cov-branch --cov-report=term-missing
       - name: Coverage gate on the core logic
         # Behaviour-bearing modules must stay fully exercised; the gate is on
         # them (not a project-wide percentage).
@@ -66,8 +70,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the image
         run: docker build -t task-dependency-service:ci .
       - name: Runs as non-root
         run: test "$(docker run --rm task-dependency-service:ci id -u)" != "0"
+      - name: Smoke test the containers end to end (compose app profile)
+        # The real image against the real stack: ready, ingests from Kafka,
+        # serves a dependency chain. Logs are printed if anything fails.
+        run: |
+          set -eu
+          docker compose --profile app up -d --build --wait
+          docker compose exec -T api python -m scripts.produce_events scenario out-of-order --n 4 --prefix ci
+          for i in $(seq 1 60); do
+            body=$(curl -fsS localhost:8000/tasks/ci-3/dependency-chain || true)
+            echo "$body" | grep -q '"complete":true' && break
+            sleep 1
+          done
+          echo "$body"
+          echo "$body" | grep -q '"id":"ci-0"'
+          curl -fsS localhost:8000/readyz
+      - name: Container logs
+        if: always()
+        run: docker compose --profile app logs --no-color api || true

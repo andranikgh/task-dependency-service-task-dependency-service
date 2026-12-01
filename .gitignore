@@ -24,3 +24,7 @@ bench_results.json
 .coverage
 .coverage.*
 htmlcov/
+
+# tool caches
+.hypothesis/
+.ruff_cache/
