@@ -6,19 +6,82 @@ build-backend = "setuptools.build_meta"
 name = "task-dependency-service"
 version = "0.1.0"
 requires-python = ">=3.11"
+# Lower bounds = oldest versions that have every API the code uses
+# (pymongo AsyncMongoClient, redis-py aclose(), aiokafka error classes,
+# FastAPI lifespan); upper bounds = next major. The exact versions
+# CI and the Docker image are built and tested with are in constraints.txt.
 dependencies = [
-    "fastapi>=0.111.0",
-    "uvicorn[standard]>=0.29.0",
-    "motor>=3.4.0",
-    "redis[asyncio]>=5.0.0",
-    "aiokafka>=0.11.0",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.0.0",
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.30,<1",
+    "pymongo>=4.13,<5",
+    "redis>=5.2,<9",
+    "aiokafka>=0.12,<1",
+    "pydantic>=2.7,<3",
+    "pydantic-settings>=2.4,<3",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",
-    "pytest-asyncio>=0.23.0",
-    "httpx>=0.27.0",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.25,<2",
+    "pytest-cov>=5,<8",
+    "httpx>=0.27,<1",
+    "hypothesis>=6.100,<7",
+    "testcontainers>=4.8,<5",
+    "ruff>=0.6,<1",
+    "mypy>=1.11,<3",
 ]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF", "PT", "TID"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["app", "tests", "scripts"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# These packages ship without type information.
+module = ["aiokafka.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+markers = [
+    "integration: needs Docker (real MongoDB / Redis / Kafka via testcontainers)",
+    "bench: heavy benchmark, opt-in with -m bench",
+]
+addopts = "-ra --strict-markers -m 'not integration and not bench'"
+# Treat every warning as an error, so leaked clients, unawaited coroutines and
+# deprecations fail the test run.
+#
+# Exception: unclosed sockets that never connected (no raddr in the repr).
+# PyMongo 4.20 does not close a server monitor's connecting socket when the
+# monitor is cancelled. That happens when client.close() runs while MongoDB is
+# paused or stopped (failure-injection tests), and the garbage collector then
+# releases the socket. Connected sockets and unclosed clients still fail the
+# run. Socket warnings cannot be scoped to a module, so this also covers our
+# own code, which opens no raw sockets.
+# Remove this exception once PyMongo closes the socket on cancellation.
+filterwarnings = [
+    "error",
+    'ignore:unclosed <socket\.socket fd=\d+, family=\d+, type=\d+, proto=\d+, laddr=\([^)]*\)>$:ResourceWarning',
+]
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+# The worker and CLI tests run real subprocesses; measure them too.
+patch = ["subprocess"]
+parallel = true

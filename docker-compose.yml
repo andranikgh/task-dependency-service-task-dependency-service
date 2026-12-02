@@ -1,31 +1,114 @@
-version: "3.9"
+# Local stack: Kafka (KRaft), MongoDB, Redis -- plus, behind profiles, the
+# service itself:
+#   docker compose up -d                       infrastructure only (run the app on the host)
+#   docker compose --profile app up -d         + API (consuming in-process)
+#   API_INGEST_ENABLED=false docker compose --profile app --profile workers up -d --scale worker=3
+#                                              + API (read-only) and 3 ingestion workers
+# Host ports come from the environment (or .env), with the README ports as defaults.
+
+x-kafka-image: &kafka-image apache/kafka:4.1.1
 
 services:
   kafka:
-    image: bitnamilegacy/kafka:3.7
+    image: *kafka-image
     ports:
-      - "9092:9092"
+      - "${KAFKA_HOST_PORT:-9092}:9094"
     environment:
-      KAFKA_CFG_NODE_ID: 0
-      KAFKA_CFG_PROCESS_ROLES: controller,broker
-      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
-      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      # PLAINTEXT serves other containers (kafka:9092); PLAINTEXT_HOST serves the host.
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:${KAFKA_HOST_PORT:-9092}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topics are created explicitly by kafka-init (partition count matters).
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  kafka-init:
+    image: *kafka-image
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic "${KAFKA_TOPIC:-tasks.events}" --partitions "${KAFKA_TOPIC_PARTITIONS:-6}" --replication-factor 1
+        $$T --bootstrap-server kafka:9092 --create --if-not-exists --topic "${KAFKA_DLQ_TOPIC:-tasks.events.dlq}" --partitions 3 --replication-factor 1
+        $$T --bootstrap-server kafka:9092 --describe --topic "${KAFKA_TOPIC:-tasks.events}"
+    restart: "no"
 
   mongo:
     image: mongo:7
     ports:
-      - "27017:27017"
+      - "${MONGO_HOST_PORT:-27017}:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    profiles: ["app"]
+    build: .
+    image: task-dependency-service:local
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    environment: &service-env
+      MONGODB_URL: mongodb://mongo:27017
+      REDIS_URL: redis://redis:6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-tasks.events}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-tasks.events.dlq}
+      INGEST_ENABLED: ${API_INGEST_ENABLED:-true}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on: &service-deps
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    # Longer than INGEST_SHUTDOWN_TIMEOUT_S (8 s) so the in-flight batch commits.
+    stop_grace_period: 15s
+
+  worker:
+    profiles: ["workers"]
+    image: task-dependency-service:local
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      <<: *service-env
+      INGEST_ENABLED: "true"
+    depends_on: *service-deps
+    healthcheck:
+      disable: true  # no HTTP server; liveness = the process itself
+    stop_grace_period: 15s
 
 volumes:
   mongo_data:
